@@ -320,14 +320,12 @@ extension LeanClient {
     /// Mathlib names, with their statements, that might be what the code meant where Lean didn't know a name. Empty when
     /// every name was known; each search takes a few seconds.
     func suggestions(for check: LeanCheck, limit: Int = 8) async -> [String] {
-        var found: [String] = []
-        for name in Self.unknownNames(in: check).prefix(2) {
-            guard let program = LeanProver.searchProgram(Self.fragments(of: name), limit: limit),
-                  let result = try? await self.check(program) else { continue }
-            let hits = result.messages.filter { $0.severity == "info" }.map { String($0.text.prefix(300)) }
-            found += hits.map { "for \(name): \($0)" }
-        }
-        return found
+        let names = Array(Self.unknownNames(in: check).prefix(3))
+        guard !names.isEmpty, let program = LeanProver.searchProgram(queries: names.map(Self.fragments(of:)), limit: limit),
+              let result = try? await self.check(program), result.ok else { return [] }
+        // One pass answers every name, since the pass over Mathlib is what takes the time.
+        let hits = LeanProver.searchHits(result, queries: names.count)
+        return zip(names, hits).flatMap { name, found in found.map { "for \(name): \(String($0.prefix(300)))" } }
     }
 }
 

@@ -141,7 +141,12 @@ actor LeanProver {
             let finishing = isSpent
             var outputs: [JSONValue] = []
             var question: (call: String, text: String)?
+            let searched = finishing ? [:] : await searchTogether(calls.filter { $0.name == "search_mathlib" })
             for call in calls {
+                if let result = searched[call.id] {
+                    outputs.append(Self.output(call.id, result))
+                    continue
+                }
                 if call.name == "ask_user", question == nil, !finishing, let text = call.arguments["question"]?.stringValue, !text.isEmpty {
                     question = (call.id, text)
                     continue
@@ -159,6 +164,22 @@ actor LeanProver {
         return .finished(try await accepted(Self.finalAnswer(in: reply)))
     }
 
+    static func seconds(_ duration: Duration) -> String {
+        String(format: "%.1f", Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18)
+    }
+
+    /// One line for the log about a model call: how long it took, how hard it thought, and what it asked for.
+    static func roundLog(_ reply: JSONValue, effort: String, took: Duration) -> String {
+        let usage = reply["usage"]
+        let thought = usage?["output_tokens_details"]?["reasoning_tokens"]?.intValue ?? 0
+        let wrote = usage?["output_tokens"]?.intValue ?? 0
+        let read = usage?["input_tokens"]?.intValue ?? 0
+        let cached = usage?["input_tokens_details"]?["cached_tokens"]?.intValue ?? 0
+        let calls = functionCalls(in: reply).map(\.name)
+        return String(format: "Prover round: %@ s at %@ effort, %d tokens read (%d cached), %d written (%d thinking); ",
+                      seconds(took), effort, read, cached, wrote, thought) + (calls.isEmpty ? "answered." : "calls \(calls.joined(separator: ", ")).")
+    }
+
     private var isSpent: Bool { checks >= budget.checks || working >= budget.time }
 
     /// Carries out one tool call and gives the result the model reads.
@@ -170,21 +191,20 @@ actor LeanProver {
         case "lean_check":
             guard let code = call.arguments["code"]?.stringValue else { return #"{"error": "lean_check takes {\"code\": \"<Lean>\"}."}"# }
             checks += 1
-            await progress(.checking(checks))
-            return await timed {
+            let number = checks
+            await progress(.checking(number))
+            let clock = ContinuousClock(), started = clock.now
+            let result: String = await timed {
                 guard let check = try? await self.lean.check(code, attempts: 3) else {
                     return #"{"error": "Lean couldn't run that check. Try once more; if it fails again, reply with the JSON object."}"#
                 }
                 return Self.feedback(check, suggestions: await self.lean.suggestions(for: check))
             }
+            await TutorLog.write("Prover check \(number): \(Self.seconds(clock.now - started)) s in Lean, with any name search.")
+            return result
         case "search_mathlib":
-            let fragments = (call.arguments["fragments"]?.arrayValue ?? []).compactMap(\.stringValue)
-            guard let program = Self.searchProgram(fragments) else {
-                return #"{"error": "Give one to four name fragments of letters, digits, dots and underscores, such as [\"even\", \"pow\"]."}"#
-            }
-            await progress(.searching(fragments.joined(separator: " ")))
-            return await timed { (try? await self.lean.check(program, attempts: 3)).map(Self.searchResults) }
-                ?? #"{"error": "The search couldn't run. Try again, or use exact? in the step."}"#
+            // Answered with the round's other searches, in searchTogether.
+            return #"{"error": "The search couldn't run. Try again, or use exact? in the step."}"#
         case "show_progress":
             let text = call.arguments["text"]?.stringValue ?? ""
             if !text.isEmpty { await progress(.note(text)) }
@@ -194,6 +214,38 @@ actor LeanProver {
         default:
             return #"{"error": "There is no tool called \#(call.name)."}"#
         }
+    }
+
+    /// Answers every search_mathlib call of a round in one pass over Mathlib, since the pass is what takes the time.
+    /// Calls with fragments that can't be searched get an error of their own.
+    private func searchTogether(_ calls: [Call]) async -> [String: String] {
+        guard !calls.isEmpty else { return [:] }
+        var results: [String: String] = [:]
+        var asked: [(call: Call, fragments: [String])] = []
+        for call in calls {
+            let fragments = (call.arguments["fragments"]?.arrayValue ?? []).compactMap(\.stringValue)
+            if let cleaned = Self.cleaned(fragments) {
+                asked.append((call, cleaned))
+            } else {
+                results[call.id] = #"{"error": "Give one to four name fragments of letters, digits, dots and underscores, such as [\"even\", \"pow\"]."}"#
+            }
+        }
+        guard !asked.isEmpty, let program = Self.searchProgram(queries: asked.map(\.fragments)) else { return results }
+        await progress(.searching(asked.map { $0.fragments.joined(separator: " ") }.joined(separator: "; ")))
+        let clock = ContinuousClock(), started = clock.now
+        let check = await timed { try? await self.lean.check(program, attempts: 3) }
+        await TutorLog.write("Prover search: \(asked.count) quer\(asked.count == 1 ? "y" : "ies") in \(Self.seconds(clock.now - started)) s.")
+        let hits = check.map { Self.searchHits($0, queries: asked.count) }
+        for (index, entry) in asked.enumerated() {
+            if let check, !check.ok {
+                results[entry.call.id] = Self.encoded(.object(["error": .string(check.messages.first(where: \.isError)?.text ?? "The search failed.")]))
+            } else if let hits {
+                results[entry.call.id] = Self.searchResults(hits[index])
+            } else {
+                results[entry.call.id] = #"{"error": "The search couldn't run. Try again, or use exact? in the step."}"#
+            }
+        }
+        return results
     }
 
     /// Runs `work`, counting its time against the budget.
@@ -238,6 +290,7 @@ actor LeanProver {
     }
 
     private func respond(_ body: JSONValue) async throws -> JSONValue {
+        let clock = ContinuousClock(), started = clock.now
         var request = URLRequest(url: base.appending(path: "responses"), timeoutInterval: 240)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -250,6 +303,7 @@ actor LeanProver {
         if reply["status"]?.stringValue == "failed" {
             throw AIFailure(message: reply["error"]?["message"]?.stringValue ?? String(localized: "The prover failed."))
         }
+        await TutorLog.write(Self.roundLog(reply, effort: body["reasoning"]?["effort"]?.stringValue ?? "", took: clock.now - started))
         return reply
     }
 
@@ -405,45 +459,69 @@ actor LeanProver {
         return encoded(.object(out))
     }
 
-    private static func encoded(_ value: JSONValue) -> String {
+    static func encoded(_ value: JSONValue) -> String {
         (try? value.serialized(pretty: false)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
     }
 
     // MARK: Searching Mathlib
 
-    /// A Lean program that lists theorems whose full names contain every fragment, or nil for fragments that can't be
-    /// put safely into it. Searching through Lean needs nothing beyond the Lean service.
-    static func searchProgram(_ fragments: [String], limit: Int = 25) -> String? {
+    /// The fragments as they go into the search program, or nil for any that can't be put safely into it.
+    static func cleaned(_ fragments: [String]) -> [String]? {
         let cleaned = fragments.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
         guard (1...4).contains(cleaned.count),
               cleaned.allSatisfy({ $0.range(of: #"^[a-z0-9_.']+$"#, options: .regularExpression) != nil }) else { return nil }
-        let list = cleaned.map { "\"\($0)\"" }.joined(separator: ", ")
+        return cleaned
+    }
+
+    /// A Lean program that answers several searches in one pass over Mathlib's names, which is what takes the time:
+    /// for each query, the theorems whose full names contain all its fragments, shortest first, each line tagged with
+    /// the query's index as "[i] name : statement". Nil if any query can't be put safely into it.
+    static func searchProgram(queries: [[String]], limit: Int = 25) -> String? {
+        let checked = queries.map(cleaned)
+        guard !checked.isEmpty, checked.allSatisfy({ $0 != nil }) else { return nil }
+        let list = checked.compactMap { $0 }.map { "[" + $0.map { "\"\($0)\"" }.joined(separator: ", ") + "]" }.joined(separator: ", ")
         return """
         open Lean Elab Command in
         #eval show CommandElabM Unit from do
           let env ← getEnv
-          let fragments := [\(list)]
-          let mut hits : Array (Name × ConstantInfo) := #[]
+          let queries : Array (List String) := #[\(list)]
+          let mut hits : Array (Array (Name × ConstantInfo)) := queries.map (fun _ => #[])
           for (n, c) in env.constants.toList do
-            if hits.size ≥ 2000 then break
             if n.isInternal || n.isImplementationDetail then continue
             let s := n.toString.toLower
-            if fragments.all (fun f => (s.splitOn f).length > 1) then hits := hits.push (n, c)
-          let ranked := hits.qsort (fun a b => a.1.toString.length < b.1.toString.length)
-          for (n, c) in ranked[:\(limit)] do
-            logInfo m!"{n} : {c.type}"
+            for i in [0:queries.size] do
+              if hits[i]!.size < 2000 && queries[i]!.all (fun f => (s.splitOn f).length > 1) then
+                hits := hits.modify i (·.push (n, c))
+          for i in [0:queries.size] do
+            let ranked := hits[i]!.qsort (fun a b => a.1.toString.length < b.1.toString.length)
+            for (n, c) in ranked[:\(limit)] do
+              logInfo m!"[{i}] {n} : {c.type}"
         """
     }
 
-    static func searchResults(_ check: LeanCheck) -> String {
-        let found = check.messages.filter { $0.severity == "info" }.map { JSONValue.string(String($0.text.prefix(400))) }
-        if !check.ok {
-            return encoded(.object(["error": .string(check.messages.first(where: \.isError)?.text ?? "The search failed.")]))
+    /// One query's search, for callers with a single list of fragments.
+    static func searchProgram(_ fragments: [String], limit: Int = 25) -> String? {
+        searchProgram(queries: [fragments], limit: limit)
+    }
+
+    /// The lines each query found, by its index, with the tags taken off.
+    static func searchHits(_ check: LeanCheck, queries: Int) -> [[String]] {
+        var hits = Array(repeating: [String](), count: queries)
+        for message in check.messages where message.severity == "info" {
+            guard message.text.hasPrefix("["), let close = message.text.firstIndex(of: "]"),
+                  let index = Int(message.text[message.text.index(after: message.text.startIndex)..<close]),
+                  hits.indices.contains(index) else { continue }
+            hits[index].append(String(message.text[message.text.index(after: close)...].drop { $0 == " " }))
         }
+        return hits
+    }
+
+    /// The result one search_mathlib call reads.
+    static func searchResults(_ found: [String]) -> String {
         if found.isEmpty {
             return #"{"results": [], "hint": "No names match. Try fewer or shorter fragments, or exact? in the step."}"#
         }
-        return encoded(.object(["results": .array(found)]))
+        return encoded(.object(["results": .array(found.map { .string(String($0.prefix(400))) })]))
     }
 
     // MARK: What counts as a proof

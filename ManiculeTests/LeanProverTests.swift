@@ -130,20 +130,27 @@ final class LeanProverTests: XCTestCase {
 
     func testTheSearchProgramTakesOnlySafeFragments() throws {
         let program = try XCTUnwrap(LeanProver.searchProgram(["Int", " even ", "pow"]))
-        XCTAssertTrue(program.contains(#"let fragments := ["int", "even", "pow"]"#), program)
+        XCTAssertTrue(program.contains(#"let queries : Array (List String) := #[["int", "even", "pow"]]"#), program)
+        let two = try XCTUnwrap(LeanProver.searchProgram(queries: [["even", "pow"], ["dvd_of_dvd_pow"]]))
+        XCTAssertTrue(two.contains(#"#[["even", "pow"], ["dvd_of_dvd_pow"]]"#), two)
+        XCTAssertNil(LeanProver.searchProgram(queries: [["even"], ["bad\"name"]]), "one bad query spoils the program")
         XCTAssertNil(LeanProver.searchProgram([]))
         XCTAssertNil(LeanProver.searchProgram(["a", "b", "c", "d", "e"]), "at most four")
         XCTAssertNil(LeanProver.searchProgram(["even\"] ++ IO.println \"x"]), "nothing that could break out of the string")
     }
 
-    func testSearchResultsAreLeansInfoMessages() throws {
+    func testSearchHitsAreSortedByQuery() throws {
         let check = try XCTUnwrap(LeanCheck(.object(["ok": .bool(true), "sorries": .array([]), "messages": .array([
-            .object(["severity": .string("info"), "line": .number(2), "text": .string("Int.even_pow : ∀ {m : ℤ} {n : ℕ}, Even (m ^ n) ↔ Even m ∧ n ≠ 0")]),
+            .object(["severity": .string("info"), "line": .number(2), "text": .string("[1] Nat.Prime.dvd_of_dvd_pow : ∀ {p m n : ℕ}, …")]),
+            .object(["severity": .string("info"), "line": .number(2), "text": .string("[0] Int.even_pow : ∀ {m : ℤ} {n : ℕ}, Even (m ^ n) ↔ Even m ∧ n ≠ 0")]),
+            .object(["severity": .string("info"), "line": .number(2), "text": .string("untagged")]),
         ])])))
-        let results = try JSONValue.parse(Data(LeanProver.searchResults(check).utf8))
+        let hits = LeanProver.searchHits(check, queries: 2)
+        XCTAssertEqual(hits[0], ["Int.even_pow : ∀ {m : ℤ} {n : ℕ}, Even (m ^ n) ↔ Even m ∧ n ≠ 0"])
+        XCTAssertEqual(hits[1], ["Nat.Prime.dvd_of_dvd_pow : ∀ {p m n : ℕ}, …"])
+        let results = try JSONValue.parse(Data(LeanProver.searchResults(hits[0]).utf8))
         XCTAssertEqual(results["results"]?.arrayValue?.first?.stringValue?.hasPrefix("Int.even_pow :"), true)
-        let none = try XCTUnwrap(LeanCheck(.object(["ok": .bool(true), "sorries": .array([]), "messages": .array([])])))
-        XCTAssertNotNil(try JSONValue.parse(Data(LeanProver.searchResults(none).utf8))["hint"])
+        XCTAssertNotNil(try JSONValue.parse(Data(LeanProver.searchResults([]).utf8))["hint"])
     }
 
     // MARK: Names Lean didn't know
@@ -187,17 +194,26 @@ final class LeanProverTests: XCTestCase {
         reset([Self.check("c1", "example (p : ℤ) (h : Odd p) : Odd (p^2) := Int.odd_pow_of_odd h 2"),
                Self.answer(proved: false, lean: "")]) { code in
             code.contains("#eval show CommandElabM")
-                ? #"{"ok":true,"messages":[{"severity":"info","line":2,"column":0,"text":"Odd.pow : ∀ {a : α} {n : ℕ}, Odd a → Odd (a ^ n)"}],"sorries":[],"elapsed_s":5}"#
+                ? #"{"ok":true,"messages":[{"severity":"info","line":2,"column":0,"text":"[0] Odd.pow : ∀ {a : α} {n : ℕ}, Odd a → Odd (a ^ n)"}],"sorries":[],"elapsed_s":5}"#
                 : #"{"ok":false,"messages":[{"severity":"error","line":1,"column":0,"text":"Unknown constant `Int.odd_pow_of_odd`"}],"sorries":[],"elapsed_s":0.1}"#
         }
         _ = try await prover().start(claim: "c", approach: "a", context: "")
-        XCTAssertTrue(ProverStubProtocol.leanCodes.last?.contains(#"let fragments := ["odd", "pow"]"#) == true, "searched for the name")
+        XCTAssertTrue(ProverStubProtocol.leanCodes.last?.contains(#"#[["odd", "pow"]]"#) == true, "searched for the name")
         let output = ProverStubProtocol.proverBodies.last?["input"]?.arrayValue?.first?["output"]?.stringValue ?? ""
         let feedback = try JSONValue.parse(Data(output.utf8))
         XCTAssertEqual(feedback["did_you_mean"]?.arrayValue?.first?.stringValue?.hasPrefix("for Int.odd_pow_of_odd: Odd.pow"), true)
     }
 
     // MARK: Proofs only through Lean
+
+    func testARoundIsLoggedWithItsTimeAndThinking() {
+        let reply: JSONValue = .object(["usage": .object([
+            "input_tokens": .number(5_000), "input_tokens_details": .object(["cached_tokens": .number(4_000)]),
+            "output_tokens": .number(900), "output_tokens_details": .object(["reasoning_tokens": .number(700)]),
+        ]), "output": .array([.object(["type": .string("function_call"), "name": .string("lean_check"), "call_id": .string("c")])])])
+        XCTAssertEqual(LeanProver.roundLog(reply, effort: "low", took: .milliseconds(12_340)),
+                       "Prover round: 12.3 s at low effort, 5000 tokens read (4000 cached), 900 written (700 thinking); calls lean_check.")
+    }
 
     func testTheVoiceIsToldPlainlyWhatTheProverDid() {
         XCTAssertTrue(TutorSession.proverNews(.object(["proved": .bool(true), "idea": .string("parity")]))
@@ -391,6 +407,23 @@ final class LeanProverTests: XCTestCase {
         XCTAssertEqual(resumed?["previous_response_id"]?.stringValue, "q1-reply")
         XCTAssertEqual(resumed?["input"]?.arrayValue?.first?["call_id"]?.stringValue, "q1")
         XCTAssertEqual(resumed?["input"]?.arrayValue?.first?["output"]?.stringValue, #"{"answer": "By contradiction"}"#)
+    }
+
+    func testARoundsSearchesShareOneLeanPass() async throws {
+        let both = "{\"id\":\"s-reply\",\"output\":[" + [("s1", ["even", "pow"]), ("s2", ["dvd_of_dvd_pow"])].map { id, fragments in
+            let arguments = String(decoding: try! JSONValue.object(["fragments": .array(fragments.map { .string($0) })]).serialized(pretty: false), as: UTF8.self)
+            return String(decoding: try! JSONValue.object(["type": .string("function_call"), "name": .string("search_mathlib"), "call_id": .string(id),
+                                                           "arguments": .string(arguments)]).serialized(pretty: false), as: UTF8.self)
+        }.joined(separator: ",") + "]}"
+        reset([both, Self.answer(proved: false, lean: "")]) { _ in
+            #"{"ok":true,"messages":[{"severity":"info","line":2,"column":0,"text":"[0] Int.even_pow : …"},{"severity":"info","line":2,"column":0,"text":"[1] Prime.dvd_of_dvd_pow : …"}],"sorries":[],"elapsed_s":5}"#
+        }
+        _ = try await prover().start(claim: "c", approach: "a", context: "")
+        XCTAssertEqual(ProverStubProtocol.leanCodes.count, 1, "one pass for both searches")
+        let outputs = ProverStubProtocol.proverBodies.last?["input"]?.arrayValue ?? []
+        XCTAssertEqual(outputs.map { $0["call_id"]?.stringValue }, ["s1", "s2"])
+        XCTAssertTrue(outputs.first?["output"]?.stringValue?.contains("Int.even_pow") == true)
+        XCTAssertTrue(outputs.last?["output"]?.stringValue?.contains("Prime.dvd_of_dvd_pow") == true)
     }
 
     func testProgressReachesThePanel() async throws {
