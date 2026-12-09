@@ -1,0 +1,330 @@
+import CryptoKit
+import Foundation
+
+// MARK: Credentials and signing
+
+/// AWS credentials that may invoke a Lean deployment. Long-lived keys have no session token; temporary ones, as a Cognito
+/// identity pool will hand out, have one and an expiry.
+struct AWSCredentials: Sendable, Hashable {
+    let accessKeyID: String
+    let secretAccessKey: String
+    var sessionToken: String?
+}
+
+/// AWS Signature Version 4, for the one kind of request the Lean service takes: a POST of a JSON body with no query.
+enum SigV4 {
+    /// The headers that sign a POST of `body` to `url`: x-amz-date, x-amz-security-token with temporary credentials, and
+    /// Authorization. The request must also carry `Content-Type: application/json`, which is signed.
+    static func headers(url: URL, body: Data, credentials: AWSCredentials, region: String, service: String,
+                        date: Date) -> [String: String] {
+        let stamp = timestamp(date), day = String(stamp.prefix(8))
+        var canonical: [(String, String)] = [("content-type", "application/json"), ("host", host(of: url)), ("x-amz-date", stamp)]
+        if let token = credentials.sessionToken { canonical.append(("x-amz-security-token", token)) }
+        canonical.sort { $0.0 < $1.0 }
+        let signedHeaders = canonical.map(\.0).joined(separator: ";")
+        let path = url.path(percentEncoded: true)
+        let request = ["POST", path.isEmpty ? "/" : path, url.query(percentEncoded: true) ?? "",
+                       canonical.map { "\($0.0):\($0.1.trimmingCharacters(in: .whitespaces))\n" }.joined(),
+                       signedHeaders, hex(SHA256.hash(data: body))].joined(separator: "\n")
+        let scope = "\(day)/\(region)/\(service)/aws4_request"
+        let toSign = ["AWS4-HMAC-SHA256", stamp, scope, hex(SHA256.hash(data: Data(request.utf8)))].joined(separator: "\n")
+        var key = SymmetricKey(data: Data("AWS4\(credentials.secretAccessKey)".utf8))
+        for part in [day, region, service, "aws4_request"] {
+            key = SymmetricKey(data: Data(HMAC<SHA256>.authenticationCode(for: Data(part.utf8), using: key)))
+        }
+        let signature = hex(HMAC<SHA256>.authenticationCode(for: Data(toSign.utf8), using: key))
+        var headers = ["x-amz-date": stamp,
+                       "Authorization": "AWS4-HMAC-SHA256 Credential=\(credentials.accessKeyID)/\(scope), SignedHeaders=\(signedHeaders), Signature=\(signature)"]
+        if let token = credentials.sessionToken { headers["x-amz-security-token"] = token }
+        return headers
+    }
+
+    /// The host as signed: with the port only when the URL names one.
+    static func host(of url: URL) -> String {
+        let host = url.host(percentEncoded: true) ?? ""
+        return url.port.map { "\(host):\($0)" } ?? host
+    }
+
+    /// `YYYYMMDD'T'HHMMSS'Z'` in UTC.
+    static func timestamp(_ date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        return String(format: "%04d%02d%02dT%02d%02d%02dZ", c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+    }
+
+    private static func hex<D: Sequence>(_ bytes: D) -> String where D.Element == UInt8 {
+        bytes.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+// MARK: Results
+
+/// One of Lean's messages about the checked code. Lines count from 1 and columns from 0.
+struct LeanMessage: Sendable, Hashable {
+    let severity: String
+    let line: Int?
+    let column: Int?
+    let text: String
+
+    init(_ value: JSONValue) {
+        severity = value["severity"]?.stringValue ?? "error"
+        line = value["line"]?.intValue
+        column = value["column"]?.intValue
+        text = value["text"]?.stringValue ?? ""
+    }
+
+    var isError: Bool { severity == "error" }
+}
+
+/// A `sorry` in the checked code, with the goal Lean couldn't close there.
+struct LeanSorry: Sendable, Hashable {
+    let line: Int?
+    let column: Int?
+    let goal: String
+
+    init(_ value: JSONValue) {
+        line = value["line"]?.intValue
+        column = value["column"]?.intValue
+        goal = value["goal"]?.stringValue ?? ""
+    }
+}
+
+/// What `lean_check` found. `ok` is Lean's verdict on errors alone: warnings and sorries leave it true.
+struct LeanCheck: Sendable, Hashable {
+    let ok: Bool
+    let messages: [LeanMessage]
+    let sorries: [LeanSorry]
+    let elapsed: Double
+    let timedOut: Bool
+    let truncated: Bool
+
+    init?(_ value: JSONValue) {
+        guard let ok = value["ok"]?.boolValue else { return nil }
+        self.ok = ok
+        messages = value["messages"]?.arrayValue?.map(LeanMessage.init) ?? []
+        sorries = value["sorries"]?.arrayValue?.map(LeanSorry.init) ?? []
+        elapsed = value["elapsed_s"]?.doubleValue ?? 0
+        timedOut = value["timed_out"]?.boolValue ?? false
+        truncated = value["truncated"]?.boolValue ?? false
+    }
+
+    /// Whether the code compiled with nothing left open: the only result to call checked.
+    var isClean: Bool { ok && sorries.isEmpty && !timedOut }
+}
+
+/// What `lean_verify` found: whether `proof` proves `statement` with no sorry and only the standard axioms.
+struct LeanVerification: Sendable, Hashable {
+    let verified: Bool
+    /// verified, errors, incomplete, axioms, forbidden, timeout or lean_failed.
+    let reason: String
+    let detail: String
+    let axioms: [String]
+    let messages: [LeanMessage]
+    let sorries: [LeanSorry]
+    let elapsed: Double
+
+    init?(_ value: JSONValue) {
+        guard let verified = value["verified"]?.boolValue else { return nil }
+        self.verified = verified
+        reason = value["reason"]?.stringValue ?? (verified ? "verified" : "errors")
+        detail = value["detail"]?.stringValue ?? ""
+        axioms = value["axioms"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        messages = value["messages"]?.arrayValue?.map(LeanMessage.init) ?? []
+        sorries = value["sorries"]?.arrayValue?.map(LeanSorry.init) ?? []
+        elapsed = value["elapsed_s"]?.doubleValue ?? 0
+    }
+}
+
+/// Whether the service is ready, as `lean_status` reports it.
+struct LeanStatus: Sendable, Hashable {
+    enum State: String, Sendable { case stopped, starting, stopping, installing, ready, failed, unknown }
+    let state: State
+    let detail: String?
+
+    init(_ value: JSONValue) {
+        state = value["state"]?.stringValue.flatMap(State.init(rawValue:)) ?? .unknown
+        detail = value["detail"]?.stringValue
+    }
+}
+
+/// Why a call to the Lean service didn't give a result. A check that ran is never one of these, however wrong the code.
+enum LeanError: LocalizedError, Equatable {
+    /// No endpoint or no credentials in Settings.
+    case notConfigured
+    /// AWS refused the signature: wrong or expired keys, a policy without invoke, or the device's clock is off.
+    case refused(String)
+    /// The service couldn't run the check. `state` is installing, timeout, starting or failed, or nil.
+    case service(String, state: String?)
+    /// The network or AWS failed, or the reply made no sense.
+    case unavailable(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notConfigured: String(localized: "Lean isn't set up. Add the service's address and access key in Settings › Lean.")
+        case .refused(let why): String(localized: "AWS refused the request to Lean: \(why)")
+        case .service(let why, _): why
+        case .unavailable(let why): String(localized: "Lean couldn't be reached: \(why)")
+        }
+    }
+
+    /// Worth asking again in a few seconds: the service is still starting.
+    var isStarting: Bool {
+        if case .service(_, let state) = self { return state == "starting" || state == "timeout" }
+        return false
+    }
+}
+
+// MARK: The client
+
+/// Calls a manicule-cloud Lean deployment: MCP tool calls, one JSON-RPC message per signed POST. The service is
+/// stateless, so there is no session to set up. See manicule-cloud's docs/api.md.
+struct LeanClient: Sendable {
+    let endpoint: URL
+    let region: String
+    let credentials: @Sendable () async throws -> AWSCredentials
+    var session: URLSession = .shared
+    /// A check can wait 90 s for the service to start and then run for 60 s.
+    var timeout: TimeInterval = 130
+    /// How long to wait before asking again while the service is starting.
+    var startingPause: Duration = .seconds(5)
+
+    /// Asks for the service's state; with `start`, also starts a stopped service, without waiting for it.
+    func status(start: Bool = true) async throws -> LeanStatus {
+        LeanStatus(try await call("lean_status", ["start": .bool(start)]))
+    }
+
+    /// Checks Lean code against the service's fixed imports. `attempts` covers a service still starting.
+    func check(_ code: String, fullMathlib: Bool = false, attempts: Int = 2) async throws -> LeanCheck {
+        let result = try await call("lean_check", ["code": .string(code), "full_mathlib": .bool(fullMathlib)], attempts: attempts)
+        guard let check = LeanCheck(result) else { throw LeanError.unavailable(String(localized: "The reply wasn't a check result.")) }
+        return check
+    }
+
+    /// Checks that `proof` proves `statement`.
+    func verify(statement: String, proof: String, fullMathlib: Bool = false, attempts: Int = 2) async throws -> LeanVerification {
+        let result = try await call("lean_verify", ["statement": .string(statement), "proof": .string(proof),
+                                                    "full_mathlib": .bool(fullMathlib)], attempts: attempts)
+        guard let verification = LeanVerification(result) else {
+            throw LeanError.unavailable(String(localized: "The reply wasn't a verification result."))
+        }
+        return verification
+    }
+
+    /// Calls a tool and gives its structured result, asking again after a pause while the service says it is starting.
+    func call(_ tool: String, _ arguments: [String: JSONValue], attempts: Int = 1) async throws -> JSONValue {
+        var attempt = 1
+        while true {
+            do {
+                return try await callOnce(tool, arguments)
+            } catch let error as LeanError where error.isStarting && attempt < attempts {
+                attempt += 1
+                try await Task.sleep(for: startingPause)
+            }
+        }
+    }
+
+    private func callOnce(_ tool: String, _ arguments: [String: JSONValue]) async throws -> JSONValue {
+        let reply = try await send(method: "tools/call", params: ["name": .string(tool), "arguments": .object(arguments)])
+        return try Self.toolResult(reply)
+    }
+
+    /// One JSON-RPC request, signed, and its `result`.
+    func send(method: String, params: [String: JSONValue]) async throws -> JSONValue {
+        let body = try JSONValue.object(["jsonrpc": .string("2.0"), "id": .number(1), "method": .string(method),
+                                         "params": .object(params)]).serialized(pretty: false)
+        let keys: AWSCredentials
+        do { keys = try await credentials() } catch { throw LeanError.notConfigured }
+        var request = URLRequest(url: endpoint, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        for (field, value) in SigV4.headers(url: endpoint, body: body, credentials: keys, region: region, service: "lambda", date: .now) {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw LeanError.unavailable(error.localizedDescription)
+        }
+        return try Self.rpcResult(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
+    }
+
+    /// The `result` of a JSON-RPC reply, or the error the HTTP status or the reply carries.
+    static func rpcResult(_ data: Data, status: Int) throws -> JSONValue {
+        let reply = try? JSONValue.parse(data)
+        if status == 403 || status == 401 {
+            let said = reply?["message"]?.stringValue ?? reply?["Message"]?.stringValue ?? "HTTP \(status)"
+            let message = said.hasSuffix(".") ? String(said.dropLast()) : said
+            let clock = ["Signature expired", "earlier than", "later than"].contains { message.contains($0) }
+            throw LeanError.refused(clock ? String(localized: "this device's clock is off. Set it automatically and try again.")
+                                          : String(localized: "check the access key in Settings › Lean (\(message))."))
+        }
+        guard (200..<300).contains(status), let reply else {
+            let text = String(data: data.prefix(300), encoding: .utf8).flatMap { $0.isEmpty ? nil : $0 } ?? "HTTP \(status)"
+            throw LeanError.unavailable(text)
+        }
+        if let error = reply["error"] {
+            throw LeanError.unavailable(String(localized: "the service refused the request (\(error["message"]?.stringValue ?? "error \(error["code"]?.intValue ?? 0)")."))
+        }
+        guard let result = reply["result"] else { throw LeanError.unavailable(String(localized: "The reply had no result.")) }
+        return result
+    }
+
+    /// The structured content of an MCP tool result, or the service error it reports.
+    static func toolResult(_ result: JSONValue) throws -> JSONValue {
+        let content = result["structuredContent"]
+            ?? result["content"]?.arrayValue?.first?["text"]?.stringValue.flatMap { try? JSONValue.parse(Data($0.utf8)) }
+        guard let content else { throw LeanError.unavailable(String(localized: "The reply had no result.")) }
+        if result["isError"]?.boolValue == true {
+            let error = content["error"]?.stringValue ?? String(localized: "Lean couldn't run the check.")
+            let detail = content["detail"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+            throw LeanError.service(detail.map { "\(error) (\($0))" } ?? error, state: content["state"]?.stringValue)
+        }
+        return content
+    }
+}
+
+// MARK: Settings
+
+/// Where the Lean service is and the keys that reach it, as set in Settings › Lean. The address and region aren't secret;
+/// the keys live in this device's keychain.
+enum LeanSettings {
+    static let endpointKey = "lean.endpoint"
+    static let accessKeyAccount = "lean-access-key-id"
+    static let secretKeyAccount = "lean-secret-access-key"
+    static let sessionTokenAccount = "lean-session-token"
+
+    static var endpointText: String { UserDefaults.standard.string(forKey: endpointKey) ?? "" }
+
+    /// The endpoint and its region, when the address is a Lambda function URL: `https://<id>.lambda-url.<region>.on.aws/`.
+    static func endpoint(_ text: String) -> (url: URL, region: String)? {
+        guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)), url.scheme == "https",
+              url.query == nil, let host = url.host(), let region = region(ofHost: host) else { return nil }
+        return (url, region)
+    }
+
+    static func region(ofHost host: String) -> String? {
+        let parts = host.lowercased().split(separator: ".")
+        guard parts.count == 5, parts[1] == "lambda-url", parts[3] == "on", parts[4] == "aws", !parts[2].isEmpty else { return nil }
+        return String(parts[2])
+    }
+
+    static var savedCredentials: AWSCredentials? {
+        guard let id = AIKeys.read(account: accessKeyAccount), let secret = AIKeys.read(account: secretKeyAccount) else { return nil }
+        return AWSCredentials(accessKeyID: id, secretAccessKey: secret, sessionToken: AIKeys.read(account: sessionTokenAccount))
+    }
+
+    static var isConfigured: Bool { endpoint(endpointText) != nil && savedCredentials != nil }
+
+    /// A client for the configured service, or nil until both the address and the keys are set.
+    static func client() -> LeanClient? {
+        guard let (url, region) = endpoint(endpointText), savedCredentials != nil else { return nil }
+        return LeanClient(endpoint: url, region: region) {
+            guard let saved = savedCredentials else { throw LeanError.notConfigured }
+            return saved
+        }
+    }
+}

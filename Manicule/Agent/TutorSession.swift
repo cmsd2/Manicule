@@ -137,6 +137,10 @@ final class TutorSession: AudioSessionUser {
     private static let resumeWindow: TimeInterval = 110 * 60
     @ObservationIgnored private var studentTalking = false
     @ObservationIgnored private var thinks = false
+    /// Whether this connection has lean_check: set when it connects, from Settings › Lean.
+    @ObservationIgnored private var checksInLean = false
+    /// Whether this connection has prove_in_lean: Lean is set up and there is an OpenAI key for the prover.
+    @ObservationIgnored private var provesInLean = false
     @ObservationIgnored private var reconnects = 0
     @ObservationIgnored private var watcher: Task<Void, Never>?
     @ObservationIgnored private var speakingCheck: Task<Void, Never>?
@@ -249,6 +253,7 @@ final class TutorSession: AudioSessionUser {
         if case .failure(let problem) = TutorSettings.makeLiveClient() { return fail(problem.localizedDescription) }
         guard await AVAudioApplicationPermission.request() else { return fail(TutorError.microphoneDenied.localizedDescription) }
         state = .connecting
+        warmLean()
         do {
             guard try await AudioSessionOwner.shared.claimConversation(for: self) else {
                 return fail(String(localized: "Stop the recording first."))
@@ -325,6 +330,8 @@ final class TutorSession: AudioSessionUser {
 
     private func connect() {
         thinks = TutorSettings.thinksHarder
+        checksInLean = LeanSettings.isConfigured
+        provesInLean = LeanProver.isAvailable
         // Only Gemini keeps a conversation to resume; another provider starts a new one from the transcript.
         if !TutorSettings.liveProvider.resumes, resumeHandle != nil {
             resumeHandle = nil
@@ -427,7 +434,7 @@ final class TutorSession: AudioSessionUser {
         case .toolCalls(let calls):
             TutorLog.write("Tool calls: \(calls.map { "\($0.name) \(Self.logText($0.args))" }.joined(separator: "; ")).")
             settle()
-            work = calls.contains { $0.name == Tool.thinkHard.rawValue } ? .deliberating : .acting
+            work = calls.contains { $0.name == Tool.thinkHard.rawValue || $0.name == Tool.proveInLean.rawValue } ? .deliberating : .acting
             Task { await answer(calls) }
         case .toolCancelled:
             break
@@ -846,6 +853,105 @@ final class TutorSession: AudioSessionUser {
         return placed.landed
     }
 
+    // MARK: Lean
+
+    /// Starts the Lean service as a session starts, so it is ready by the time a check is needed. It returns at once.
+    private func warmLean() {
+        guard let lean = LeanSettings.client() else { return }
+        Task {
+            do {
+                let status = try await lean.status(start: true)
+                TutorLog.write("Lean is \(status.state.rawValue)\(status.detail.map { ": \($0)" } ?? "").")
+            } catch {
+                TutorLog.write("Couldn't reach Lean: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Runs lean_check. A clean result goes in the panel with the claim and the code; anything else gets a note, so the
+    /// panel never shows a check that didn't pass.
+    private func checkInLean(_ code: String, claim: String) async -> JSONValue {
+        guard let lean = LeanSettings.client() else {
+            return .object(["error": .string("Lean isn't set up. Say you couldn't check it.")])
+        }
+        let started = Date.now
+        TutorLog.write("Checking in Lean: \(TutorLog.quote(claim.isEmpty ? code : claim, limit: 200))")
+        show(notice: String(localized: "Checking in Lean"))
+        do {
+            let check = try await lean.check(code)
+            TutorLog.write("Lean answered in \(Int(Date.now.timeIntervalSince(started))) s: \(check.isClean ? "checked" : check.ok ? "open goals" : "errors"), \(check.messages.count) messages.")
+            if check.isClean {
+                let shown = code.contains("$") ? "" : "\n\n" + code
+                append(String(localized: "Checked in Lean: \(claim.isEmpty ? String(localized: "the code below") : claim)") + shown, by: .shown)
+            } else {
+                append(String(localized: "Lean didn't confirm \(claim.isEmpty ? String(localized: "it") : claim)."), by: .note)
+            }
+            return Self.leanReply(check)
+        } catch {
+            TutorLog.write("Lean failed after \(Int(Date.now.timeIntervalSince(started))) s: \(error.localizedDescription)")
+            append(String(localized: "Couldn't check in Lean: \(error.localizedDescription)"), by: .note)
+            return .object(["error": .string("Lean couldn't run the check: \(error.localizedDescription) Say you couldn't check it; don't claim a result.")])
+        }
+    }
+
+    /// Hands a proof to the prover, which checks every step in Lean. A proof that checked goes in the panel, step by step,
+    /// with the Lean statement it proves; one that didn't gets a note saying which step failed, and nothing else.
+    private func proveInLean(_ claim: String, approach: String, context: String) async -> JSONValue {
+        guard let lean = LeanSettings.client(), let key = AIKeys.read(.openAI) else {
+            return .object(["error": .string("Lean or the OpenAI key isn't set up. Say you can't prove it in Lean now.")])
+        }
+        let started = Date.now
+        TutorLog.write("Proving in Lean with \(LeanProver.model): \(TutorLog.quote(claim, limit: 200)), by \(TutorLog.quote(approach, limit: 120))")
+        show(notice: String(localized: "Working it out in Lean"))
+        do {
+            let proof = try await LeanProver(lean: lean, key: key).prove(claim: claim, approach: approach, context: context) { [weak self] checks in
+                await self?.show(notice: String(localized: "Checking in Lean (\(checks))"))
+            }
+            TutorLog.write("The prover finished in \(Int(Date.now.timeIntervalSince(started))) s after \(proof.checks) checks: \(proof.proved ? "proved" : "not proved"). Lean:\n\(proof.lean)")
+            if proof.proved {
+                // The proof as the student reads it; the Lean behind it is in the log, not the panel.
+                append(Self.provenText(claim: claim, proof: proof), by: .shown)
+                return .object(["proved": .bool(true), "summary": .string(proof.summary),
+                                "delivered": .string("The proof is in the panel, step by step, and Lean checked every step. Don't show it again; say in a sentence or two what was proved.")])
+            }
+            append(String(localized: "Lean couldn't confirm a proof of \(claim): \(proof.failedStep ?? String(localized: "it ran out of attempts"))"), by: .note)
+            return .object(["proved": .bool(false), "failed_step": .string(proof.failedStep ?? ""), "summary": .string(proof.summary),
+                            "delivered": .string("Nothing was shown as proved. Say which step Lean couldn't confirm and offer another approach; don't present a proof yourself.")])
+        } catch {
+            TutorLog.write("The prover failed after \(Int(Date.now.timeIntervalSince(started))) s: \(error.localizedDescription)")
+            append(String(localized: "Couldn't work it out in Lean: \(error.localizedDescription)"), by: .note)
+            return .object(["error": .string("The prover failed: \(error.localizedDescription) Say so; don't present a proof yourself.")])
+        }
+    }
+
+    /// A checked proof as the panel shows it: the claim, the numbered steps, and the Lean statement they prove.
+    nonisolated static func provenText(claim: String, proof: LeanProof) -> String {
+        var lines = [String(localized: "Proof of \(claim), checked in Lean")]
+        lines += proof.steps.enumerated().map { "\($0.offset + 1). \($0.element.tex)" }
+        if !proof.statement.isEmpty, !proof.statement.contains("$") {
+            lines.append(String(localized: "Lean checked: \(proof.statement)"))
+        }
+        return lines.joined(separator: "\n\n")
+    }
+
+    /// What the live model hears of a check: whether it passed, and enough of Lean's errors and open goals to fix the code.
+    static func leanReply(_ check: LeanCheck) -> JSONValue {
+        func located(_ line: Int?, _ text: String) -> JSONValue {
+            .string((line.map { "line \($0): " } ?? "") + String(text.prefix(600)))
+        }
+        var reply: [String: JSONValue] = ["checked": .bool(check.isClean)]
+        let errors = check.messages.filter(\.isError).prefix(5).map { located($0.line, $0.text) }
+        if !errors.isEmpty { reply["errors"] = .array(Array(errors)) }
+        let goals = check.sorries.prefix(5).map { located($0.line, $0.goal) }
+        if !goals.isEmpty { reply["open_goals"] = .array(Array(goals)) }
+        reply["meaning"] = .string(
+            check.isClean ? "Lean accepted every step, with no errors and no sorry. The Lean is in the panel. Now show the proof with show_math, step by step, say Lean checked it, and if the Lean statement differs from what the user said, say how."
+            : check.timedOut ? "Lean ran out of time. It isn't checked: say so."
+            : check.ok ? "The code compiles but leaves goals open (sorry), so it isn't checked: say so."
+            : "Lean found errors, so it isn't checked: the errors' line numbers say which step Lean didn't accept. Don't present the proof yet. Retry that step once with another tactic or a corrected step; if it still fails, show only the steps Lean accepted and say which step you couldn't confirm.")
+        return .object(reply)
+    }
+
     private func run(_ call: GeminiLiveClient.Call) async -> JSONValue {
         guard let tool = Tool(rawValue: call.name) else { return .object(["error": .string("Unknown tool \(call.name)")]) }
         let args = call.args
@@ -857,6 +963,14 @@ final class TutorSession: AudioSessionUser {
             guard let question = args["question"]?.stringValue, !question.isEmpty else { return Self.badArguments }
             return await thinkHard(question, context: args["context"]?.stringValue ?? "", wholeNotebook: args["pages"]?.stringValue == "notebook",
                                    onPage: args["deliver"]?.stringValue == "page")
+        }
+        if tool == .proveInLean {
+            guard let claim = args["claim"]?.stringValue, !claim.isEmpty else { return Self.badArguments }
+            return await proveInLean(claim, approach: args["approach"]?.stringValue ?? "", context: args["context"]?.stringValue ?? "")
+        }
+        if tool == .leanCheck {
+            guard let code = args["code"]?.stringValue, !code.isEmpty else { return Self.badArguments }
+            return await checkInLean(code, claim: args["claim"]?.stringValue ?? "")
         }
         if tool == .plot {
             let functions = args["functions"]?.arrayValue?.compactMap(\.stringValue).filter { (try? MathExpression($0)) != nil } ?? []
@@ -893,7 +1007,7 @@ final class TutorSession: AudioSessionUser {
         }
         let shape: AgentMark.Shape?
         switch tool {
-        case .look, .thinkHard, .plot:
+        case .look, .thinkHard, .plot, .leanCheck, .proveInLean:
             shape = nil
         case .show:
             shape = nil
@@ -1548,6 +1662,8 @@ final class TutorSession: AudioSessionUser {
         case clear = "clear_marks"
         case thinkHard = "think_hard"
         case plot = "plot_graph"
+        case leanCheck = "lean_check"
+        case proveInLean = "prove_in_lean"
 
         var spoken: String {
             switch self {
@@ -1567,6 +1683,8 @@ final class TutorSession: AudioSessionUser {
             case .clear: "cleared its marks"
             case .thinkHard: "thought it through"
             case .plot: "drew a graph"
+            case .leanCheck: "checked it in Lean"
+            case .proveInLean: "worked out a proof in Lean"
             }
         }
     }
@@ -1580,7 +1698,7 @@ final class TutorSession: AudioSessionUser {
                 // The live model stays quick: set to think, it stops calling its tools. Think Harder is the think_hard tool.
                 "thinkingConfig": .object(["thinkingLevel": .string("MINIMAL")]),
             ]),
-            "systemInstruction": .object(["parts": .array([.object(["text": .string(Self.instructions(for: TutorSettings.style, thinksHarder: thinks))])])]),
+            "systemInstruction": .object(["parts": .array([.object(["text": .string(Self.instructions(for: TutorSettings.style, thinksHarder: thinks, checksInLean: checksInLean, provesInLean: provesInLean))])])]),
             "tools": .array([.object(["functionDeclarations": .array(declarations())])]),
             "inputAudioTranscription": .object([:]),
             "outputAudioTranscription": .object([:]),
@@ -1699,12 +1817,45 @@ final class TutorSession: AudioSessionUser {
                      "pages": .object(["type": .string("STRING"), "enum": .array([.string("screen"), .string("notebook")]),
                                        "description": .string("Optional. screen (the default) sends the part of the page on screen; notebook sends every page with writing as well, for a question that depends on other pages or the notes as a whole.")])],
                     required: ["question", "deliver"]),
+        ] : []) + (checksInLean ? [
+            declare(.leanCheck, "Check maths in Lean 4 with Mathlib, on the user's own server: an identity, an inequality, a calculation, or the steps of a proof. Write complete Lean code with no import lines, such as example (x : ℝ) : (x + 1)^2 = x^2 + 2*x + 1 := by ring. For a proof, one example per step, each with its own short tactic. Only a reply with checked true means Lean confirmed it. The first check after a pause takes about 20 seconds while the server starts.",
+                    ["code": .object(["type": .string("STRING"), "description": .string("Lean 4 code: one or more example or theorem declarations stating the claim exactly as the user means it, each with its proof. Mathlib is already imported.")]),
+                     "claim": .object(["type": .string("STRING"), "description": .string("The claim in a few words or TeX, as the user would read it. It is shown with the result.")])],
+                    required: ["code", "claim"]),
+        ] : []) + (provesInLean ? [
+            declare(.proveInLean, "Hand a proof to a stronger model that works it out in Lean, step by step, checking every step until Lean accepts the whole proof. Takes a minute or a few. The app shows the checked proof in the panel by itself; you get back whether it was proved and a short summary.",
+                    ["claim": .object(["type": .string("STRING"), "description": .string("What to prove, complete and exact, with its hypotheses, as the user means it.")]),
+                     "approach": .object(["type": .string("STRING"), "description": .string("The argument to follow, as agreed with the user, such as by contradiction using parity, or by induction on n.")]),
+                     "context": .object(["type": .string("STRING"), "description": .string("Optional. Notation, conventions and what the user has written that the proof should use.")])],
+                    required: ["claim", "approach"]),
         ] : [])
     }
 
-    static func instructions(for style: TutorSettings.Style, thinksHarder: Bool = false) -> String {
+    static func instructions(for style: TutorSettings.Style, thinksHarder: Bool = false, checksInLean: Bool = false,
+                             provesInLean: Bool = false) -> String {
         (style == .assistant ? assistantRole : tutorRole) + "\n\n" + commonInstructions + (thinksHarder ? "\n\n" + thinkHarderInstructions : "")
+            + (checksInLean ? "\n\n" + leanInstructions : "") + (checksInLean && provesInLean ? "\n\n" + leanProofInstructions : "")
     }
+
+    /// Added while Settings › Lean has a service.
+    static let leanInstructions = """
+    Lean is available: lean_check compiles Lean 4 code against Mathlib on the user's own server. Use it for quick checks of \
+    a single fact: an identity (by ring or field_simp), an inequality (by nlinarith [sq_nonneg (a - b)] or positivity), \
+    arithmetic (by norm_num), or whether a known fact is true (by exact?, which finds it in Mathlib). Say a few words, like \
+    "checking that in Lean", and call it in the same turn. Only a reply with checked true means Lean confirmed it. Never \
+    say something was checked in Lean without that.
+    """
+
+    /// Added while a prover is available as well.
+    static let leanProofInstructions = """
+    For a proof, use prove_in_lean, never lean_check, and don't write, show or speak a proof yourself: a proof Lean hasn't \
+    checked can be wrong. There is often more than one way to prove something, so first agree the approach: when more than \
+    one would suit the user (by contradiction, by induction, by a known theorem), name them in a sentence and ask which \
+    they want, unless they already said or are working through one on the page. Then say you're working it out in Lean and \
+    call prove_in_lean straight away with the claim and the approach. The app shows the checked proof itself; when it \
+    comes back, say in a sentence or two what was proved. If it wasn't proved, say which step Lean couldn't confirm, and \
+    offer another approach.
+    """
 
     /// Added while Think Harder is on.
     static let thinkHarderInstructions = """

@@ -77,6 +77,7 @@ struct ManiculeSettingsView: View {
                 if AIFeatures.areAvailable {
                     TutorSettingsSection()
                     AISettingsSection()
+                    LeanSettingsSection()
                 }
                 recordingsSection
                 journalSection

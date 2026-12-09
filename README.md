@@ -19,6 +19,7 @@ On iPad and iPhone (not in the Mac build):
 - **It writes on the page only when you ask.** Formulas, notes, arrows, boxes and highlights go in red on a layer of their own, on free space below or beside your writing and never over it. Keep a mark and it takes the colour you chose; dismiss it and it's gone.
 - **Graphs and figures.** Ask for a plot and you get a real graph of the function that you can move and edit. Ask for a figure and it draws free-body diagrams, circuits, constructions, or solids in 3D with their hidden edges dashed.
 - **Think Harder.** For a problem the voice model shouldn't rush, it hands the question to a stronger reasoning model (Gemini Pro, a model on your ChatGPT plan, or your chat model) and puts the full answer in the panel or on the page.
+- **Checked in Lean.** Connect a manicule-cloud server in your own AWS account (Settings › Lean) and the assistant checks identities, inequalities and short proofs in Lean against Mathlib. The panel says "Checked in Lean" only when Lean accepted the code, and shows the code it checked. The server stops when idle, so the first check after a pause takes about 20 seconds.
 - **Ask Your Notes.** Questions answered from your notebooks and imported PDFs, with the sources, and the model that answered named.
 - **Handwritten maths to TeX.** Lasso an equation and get its LaTeX.
 - **Tutor mode, if you want it.** By default the assistant gives results. Switch its style to Tutor in Settings and it guides you with hints and questions before giving the answer.
