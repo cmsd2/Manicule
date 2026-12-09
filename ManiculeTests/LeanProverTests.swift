@@ -7,6 +7,9 @@ final class ProverStubProtocol: URLProtocol {
     nonisolated(unsafe) static var lean: (String) -> String = { _ in #"{"ok":true,"messages":[],"sorries":[],"elapsed_s":0.1}"# }
     nonisolated(unsafe) static var proverBodies: [JSONValue] = []
     nonisolated(unsafe) static var leanCodes: [String] = []
+    /// The service's index, as lean_search answers: by default it is still building, so Lean is asked instead.
+    nonisolated(unsafe) static var search: (JSONValue) -> String = { _ in #"{"error":"The search index is still being built.","state":"indexing"}"# }
+    nonisolated(unsafe) static var searches: [JSONValue] = []
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -18,6 +21,12 @@ final class ProverStubProtocol: URLProtocol {
         if request.url?.host() == "api.openai.com" {
             Self.proverBodies.append(sent)
             text = Self.replies.isEmpty ? #"{"id":"r","output":[]}"# : Self.replies.removeFirst()
+        } else if sent["params"]?["name"]?.stringValue == "lean_search" {
+            let arguments = sent["params"]?["arguments"] ?? .null
+            Self.searches.append(arguments)
+            let content = Self.search(arguments)
+            let isError = content.contains(#""state""#) || content.contains(#""error""#)
+            text = #"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":\#(content)\#(isError ? #","isError":true"# : "")}}"#
         } else {
             let code = sent["params"]?["arguments"]?["code"]?.stringValue ?? ""
             Self.leanCodes.append(code)
@@ -326,6 +335,8 @@ final class LeanProverTests: XCTestCase {
         ProverStubProtocol.lean = lean
         ProverStubProtocol.proverBodies = []
         ProverStubProtocol.leanCodes = []
+        ProverStubProtocol.searches = []
+        ProverStubProtocol.search = { _ in #"{"error":"The search index is still being built.","state":"indexing"}"# }
     }
 
     private func finished(_ outcome: LeanProver.Outcome) throws -> LeanProof {
@@ -424,6 +435,46 @@ final class LeanProverTests: XCTestCase {
         XCTAssertEqual(outputs.map { $0["call_id"]?.stringValue }, ["s1", "s2"])
         XCTAssertTrue(outputs.first?["output"]?.stringValue?.contains("Int.even_pow") == true)
         XCTAssertTrue(outputs.last?["output"]?.stringValue?.contains("Prime.dvd_of_dvd_pow") == true)
+    }
+
+    func testTheServicesIndexAnswersWithoutLean() async throws {
+        reset([Self.call("s1", .object(["fragments": .array([.string("Even"), .string("pow")])]), name: "search_mathlib"),
+               Self.answer(proved: false, lean: "")])
+        ProverStubProtocol.search = { _ in #"{"results":[["Int.even_pow : ∀ {m : ℤ} {n : ℕ}, Even (m ^ n) ↔ Even m ∧ n ≠ 0"]]}"# }
+        _ = try await prover().start(claim: "c", approach: "a", context: "")
+        XCTAssertTrue(ProverStubProtocol.leanCodes.isEmpty, "no Lean program when the index answers")
+        XCTAssertEqual(ProverStubProtocol.searches.first?["queries"], .array([.array([.string("even"), .string("pow")])]))
+        XCTAssertEqual(ProverStubProtocol.searches.first?["limit"], .number(25))
+        let output = ProverStubProtocol.proverBodies.last?["input"]?.arrayValue?.first?["output"]?.stringValue ?? ""
+        XCTAssertTrue(output.contains("Int.even_pow"), output)
+    }
+
+    func testLeanAnswersWhileTheIndexIsBuilding() async throws {
+        reset([Self.call("s1", .object(["fragments": .array([.string("even"), .string("pow")])]), name: "search_mathlib"),
+               Self.answer(proved: false, lean: "")]) { _ in
+            #"{"ok":true,"messages":[{"severity":"info","line":2,"column":0,"text":"[0] Int.even_pow : …"}],"sorries":[],"elapsed_s":5}"#
+        }
+        _ = try await prover().start(claim: "c", approach: "a", context: "")
+        XCTAssertEqual(ProverStubProtocol.searches.count, 1, "the index was asked first")
+        XCTAssertEqual(ProverStubProtocol.leanCodes.count, 1, "then Lean")
+        let output = ProverStubProtocol.proverBodies.last?["input"]?.arrayValue?.first?["output"]?.stringValue ?? ""
+        XCTAssertTrue(output.contains("Int.even_pow"), output)
+    }
+
+    func testTheFinalAnswerNeedNotRepeatTheLean() async throws {
+        reset([Self.check("c1", "lemma step1 : 1 = 1 := rfl\ntheorem main : True := trivial"), Self.answer(proved: true, lean: "")])
+        let proof = try finished(try await prover().start(claim: "c", approach: "a", context: ""))
+        XCTAssertTrue(proof.proved)
+        XCTAssertEqual(proof.lean, "lemma step1 : 1 = 1 := rfl\ntheorem main : True := trivial", "the last clean file stands")
+        XCTAssertEqual(ProverStubProtocol.leanCodes.count, 2, "the prover's check, then the app's own")
+    }
+
+    func testNoCleanCheckMeansNoProof() async throws {
+        reset([Self.check("c1", "theorem main : False := by simp"), Self.answer(proved: true, lean: "")]) { _ in
+            #"{"ok":false,"messages":[{"severity":"error","line":1,"column":0,"text":"simp failed"}],"sorries":[],"elapsed_s":0.1}"#
+        }
+        let proof = try finished(try await prover().start(claim: "c", approach: "a", context: ""))
+        XCTAssertFalse(proof.proved, "a claim of proof without a clean check doesn't count")
     }
 
     func testProgressReachesThePanel() async throws {

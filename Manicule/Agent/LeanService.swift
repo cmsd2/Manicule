@@ -318,14 +318,41 @@ extension LeanClient {
     }
 
     /// Mathlib names, with their statements, that might be what the code meant where Lean didn't know a name. Empty when
-    /// every name was known; each search takes a few seconds.
+    /// every name was known.
     func suggestions(for check: LeanCheck, limit: Int = 8) async -> [String] {
         let names = Array(Self.unknownNames(in: check).prefix(3))
-        guard !names.isEmpty, let program = LeanProver.searchProgram(queries: names.map(Self.fragments(of:)), limit: limit),
-              let result = try? await self.check(program), result.ok else { return [] }
-        // One pass answers every name, since the pass over Mathlib is what takes the time.
-        let hits = LeanProver.searchHits(result, queries: names.count)
-        return zip(names, hits).flatMap { name, found in found.map { "for \(name): \(String($0.prefix(300)))" } }
+        guard !names.isEmpty, let found = try? await findNames(names.map(Self.fragments(of:)), limit: limit) else { return [] }
+        return zip(names, found.hits).flatMap { name, hits in hits.map { "for \(name): \(String($0.prefix(300)))" } }
+    }
+
+    /// For each query, the Mathlib names containing all its fragments, as "name : statement", shortest first. The
+    /// service's index answers in a fraction of a second; a deployment without one, or whose index is still building or
+    /// failed, is asked through a Lean program that takes several seconds. `indexed` says which answered.
+    func findNames(_ queries: [[String]], limit: Int = 25) async throws -> (hits: [[String]], indexed: Bool) {
+        if !queries.isEmpty, queries.count <= 10, queries.allSatisfy({ $0.allSatisfy { (1...64).contains($0.count) } }) {
+            do {
+                let result = try await call("lean_search", [
+                    "queries": .array(queries.map { .array($0.map(JSONValue.string)) }),
+                    "limit": .number(Double(min(max(limit, 1), 100))),
+                ])
+                if let lists = result["results"]?.arrayValue, lists.count == queries.count {
+                    return (lists.map { ($0.arrayValue ?? []).compactMap(\.stringValue) }, true)
+                }
+            } catch LeanError.refused(let why) {
+                // AWS turned the request away; a Lean program would be turned away too.
+                throw LeanError.refused(why)
+            } catch {
+                // No such tool on an older deployment, or the index is building or failed: Lean answers instead.
+            }
+        }
+        guard let program = LeanProver.searchProgram(queries: queries, limit: limit) else {
+            throw LeanError.unavailable(String(localized: "Those names can't be searched for."))
+        }
+        let result = try await check(program, attempts: 3)
+        guard result.ok else {
+            throw LeanError.unavailable(result.messages.first(where: \.isError)?.text ?? String(localized: "The search failed."))
+        }
+        return (LeanProver.searchHits(result, queries: queries.count), false)
     }
 }
 

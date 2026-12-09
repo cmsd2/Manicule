@@ -98,6 +98,10 @@ actor LeanProver {
     private var working: Duration = .zero
     /// Results for the calls answered before a question, sent with the user's answer.
     private var held: [JSONValue] = []
+    /// The last file Lean accepted cleanly, which the final answer refers to rather than writing out again.
+    private var lastClean: String?
+    /// The last file the prover checked, clean or not, for a final answer that isn't a proof.
+    private var lastChecked: String?
     private var asking: String?
 
     init(lean: LeanClient, key: String, model: String = LeanProver.model, base: URL = URL(string: "https://api.openai.com/v1")!,
@@ -198,6 +202,7 @@ actor LeanProver {
                 guard let check = try? await self.lean.check(code, attempts: 3) else {
                     return #"{"error": "Lean couldn't run that check. Try once more; if it fails again, reply with the JSON object."}"#
                 }
+                self.remember(code, clean: check.isClean)
                 return Self.feedback(check, suggestions: await self.lean.suggestions(for: check))
             }
             await TutorLog.write("Prover check \(number): \(Self.seconds(clock.now - started)) s in Lean, with any name search.")
@@ -230,22 +235,26 @@ actor LeanProver {
                 results[call.id] = #"{"error": "Give one to four name fragments of letters, digits, dots and underscores, such as [\"even\", \"pow\"]."}"#
             }
         }
-        guard !asked.isEmpty, let program = Self.searchProgram(queries: asked.map(\.fragments)) else { return results }
+        guard !asked.isEmpty else { return results }
         await progress(.searching(asked.map { $0.fragments.joined(separator: " ") }.joined(separator: "; ")))
         let clock = ContinuousClock(), started = clock.now
-        let check = await timed { try? await self.lean.check(program, attempts: 3) }
-        await TutorLog.write("Prover search: \(asked.count) quer\(asked.count == 1 ? "y" : "ies") in \(Self.seconds(clock.now - started)) s.")
-        let hits = check.map { Self.searchHits($0, queries: asked.count) }
-        for (index, entry) in asked.enumerated() {
-            if let check, !check.ok {
-                results[entry.call.id] = Self.encoded(.object(["error": .string(check.messages.first(where: \.isError)?.text ?? "The search failed.")]))
-            } else if let hits {
-                results[entry.call.id] = Self.searchResults(hits[index])
-            } else {
-                results[entry.call.id] = #"{"error": "The search couldn't run. Try again, or use exact? in the step."}"#
+        do {
+            let found = try await timed { try await self.lean.findNames(asked.map(\.fragments)) }
+            await TutorLog.write("Prover search: \(asked.count) quer\(asked.count == 1 ? "y" : "ies") in \(Self.seconds(clock.now - started)) s, \(found.indexed ? "from the index" : "through Lean").")
+            for (index, entry) in asked.enumerated() {
+                results[entry.call.id] = Self.searchResults(found.hits.indices.contains(index) ? found.hits[index] : [])
+            }
+        } catch {
+            for entry in asked {
+                results[entry.call.id] = Self.encoded(.object(["error": .string("The search couldn't run (\(error.localizedDescription)). Try again, or use exact? in the step.")]))
             }
         }
         return results
+    }
+
+    private func remember(_ code: String, clean: Bool) {
+        lastChecked = code
+        if clean { lastClean = code }
     }
 
     /// Runs `work`, counting its time against the budget.
@@ -258,7 +267,9 @@ actor LeanProver {
     /// The model's answer, kept as proved only if Lean, asked again by the app, agrees.
     private func accepted(_ answer: JSONValue?) async throws -> LeanProof {
         guard let answer else { throw AIFailure(message: String(localized: "The prover gave no answer.")) }
-        let code = answer["lean"]?.stringValue ?? ""
+        // The answer refers to the last clean file rather than repeating it; an answer that does write one out is kept.
+        let written = answer["lean"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        let code = written ?? (answer["proved"]?.boolValue == true ? lastClean : lastChecked) ?? ""
         let steps = (answer["steps"]?.arrayValue ?? []).compactMap { step -> LeanProof.Step? in
             guard let tex = step["tex"]?.stringValue, !tex.isEmpty else { return nil }
             let title = step["title"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? Self.firstSentence(of: tex)
@@ -332,10 +343,10 @@ actor LeanProver {
 
     When the whole file checks with no errors and no sorry, or your time is up, reply with only a JSON object and no tool \
     call: {"proved": true or false, "statement": "the Lean statement of main", "idea": "...", "steps": [{"lemma": "step2", \
-    "title": "...", "tex": "...", "formal": "..."}], \
-    "lean": "the whole file as last checked", "failed_step": "when not proved: which step didn't check and why, in a \
-    sentence", "summary": "one or two sentences on what was proved and how"}. Set proved to true only if your last check \
-    of exactly that file was clean.
+    "title": "...", "tex": "...", "formal": "..."}], "failed_step": "when not proved: which step didn't check and why, in \
+    a sentence", "summary": "one or two sentences on what was proved and how"}. Don't write the Lean out again: the app \
+    keeps the last file Lean accepted cleanly, and that is the proof. Set proved to true only if that file proves main; \
+    the lemmas your steps name must be the ones in it.
 
     The steps are the proof the student reads, not a list of your lemmas: write it as a mathematician would on paper, \
     following the agreed approach, in words with maths between dollar signs, one step per entry, each saying what is \
@@ -369,7 +380,7 @@ actor LeanProver {
     static let tools: [JSONValue] = [
         function("lean_check", "Compile a whole Lean 4 file against Mathlib. Returns ok, Lean's errors with their lines, the goals left at each sorry, and Lean's \"Try this\" suggestions.",
                  ["code": .object(["type": .string("string"), "description": .string("The whole Lean file, with no import lines.")])], required: ["code"]),
-        function("search_mathlib", "List up to 25 Mathlib theorems and definitions whose full names contain every fragment, ignoring case, shortest names first, with their statements. Takes a few seconds.",
+        function("search_mathlib", "List up to 25 Mathlib theorems and definitions whose full names contain every fragment, ignoring case, shortest names first, with their statements. Fast: search as often as you need.",
                  ["fragments": .object(["type": .string("array"), "items": .object(["type": .string("string")]),
                                         "description": .string("One to four fragments of a name, such as [\"int\", \"even\", \"pow\"] or [\"dvd_of_dvd_pow\"].")])],
                  required: ["fragments"]),
@@ -468,7 +479,7 @@ actor LeanProver {
     /// The fragments as they go into the search program, or nil for any that can't be put safely into it.
     static func cleaned(_ fragments: [String]) -> [String]? {
         let cleaned = fragments.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
-        guard (1...4).contains(cleaned.count),
+        guard (1...4).contains(cleaned.count), cleaned.allSatisfy({ $0.count <= 64 }),
               cleaned.allSatisfy({ $0.range(of: #"^[a-z0-9_.']+$"#, options: .regularExpression) != nil }) else { return nil }
         return cleaned
     }
