@@ -7,6 +7,8 @@ struct LeanProof: Sendable, Hashable {
         let title: String
         /// The step as the user reads it: words, with maths between dollar signs.
         let tex: String
+        /// What the step establishes, stated precisely in ordinary notation (quantifiers, sets), as its Lean lemma says it.
+        var formal: String = ""
         /// The Lean lemma that checks it, such as step2.
         let lemma: String?
     }
@@ -208,7 +210,7 @@ actor LeanProver {
         let steps = (answer["steps"]?.arrayValue ?? []).compactMap { step -> LeanProof.Step? in
             guard let tex = step["tex"]?.stringValue, !tex.isEmpty else { return nil }
             let title = step["title"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? Self.firstSentence(of: tex)
-            return LeanProof.Step(title: title, tex: tex, lemma: step["lemma"]?.stringValue)
+            return LeanProof.Step(title: title, tex: tex, formal: step["formal"]?.stringValue ?? "", lemma: step["lemma"]?.stringValue)
         }
         var failed = answer["failed_step"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
         var proved = false
@@ -276,7 +278,7 @@ actor LeanProver {
 
     When the whole file checks with no errors and no sorry, or your time is up, reply with only a JSON object and no tool \
     call: {"proved": true or false, "statement": "the Lean statement of main", "idea": "...", "steps": [{"lemma": "step2", \
-    "title": "...", "tex": "..."}], \
+    "title": "...", "tex": "...", "formal": "..."}], \
     "lean": "the whole file as last checked", "failed_step": "when not proved: which step didn't check and why, in a \
     sentence", "summary": "one or two sentences on what was proved and how"}. Set proved to true only if your last check \
     of exactly that file was clean.
@@ -289,7 +291,10 @@ actor LeanProver {
 
     The student sees the proof as an outline first and opens a step for its detail, so: idea is the key insight in one \
     sentence, the thing to remember, such as "If $\\sqrt 2 = p/q$ in lowest terms, parity forces both $p$ and $q$ to be \
-    even."; each title says what the step establishes in a few words, such as "$p$ is even"; each tex is the step in full.
+    even."; each title says what the step establishes in a few words, such as "$p$ is even"; each tex is the step in full; \
+    each formal is what the step establishes as a precise statement in ordinary mathematical notation, with its \
+    hypotheses, quantifiers and set notation as they apply, between dollar signs, saying exactly what its Lean lemma \
+    says, such as "$\\forall p, q \\in \\mathbb{Z},\\ p^2 = 2q^2 \\implies 2 \\mid p$".
     """
 
     private static func function(_ name: String, _ about: String, _ properties: [String: JSONValue], required: [String]) -> JSONValue {

@@ -3,6 +3,11 @@ import Foundation
 /// One connection to the Gemini Live API over a WebSocket: JSON messages out, events back on the main actor.
 @MainActor
 final class GeminiLiveClient: LiveVoiceClient {
+    /// Gemini answers as soon as the user stops; the app can't read the turn first.
+    let steersTurns = false
+    func replyToTurn(steering: String?) {}
+    func notify(_ text: String) { sendText(text) }
+
     typealias Call = LiveVoiceCall
     typealias Event = LiveVoiceEvent
 

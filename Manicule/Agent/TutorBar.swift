@@ -37,6 +37,10 @@ struct AssistantPanel: View {
     /// What a drag is doing to it, and how far it has gone.
     @State private var drag: (kind: DragKind, by: CGSize)?
     @State private var showsSettings = false
+    /// Whether the conversation keeps the newest line in view. Scrolling up to read stops it, until the user scrolls
+    /// back down or speaks again; otherwise each new word or progress update would pull them back down.
+    @State private var followsLatest = true
+    @State private var atLatest = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum DragKind { case move, bottomRight, topLeft }
@@ -414,8 +418,22 @@ struct AssistantPanel: View {
                 .padding(.bottom, Space.x4)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onChange(of: tutor.lines.last?.text) { reader.scrollTo(Self.bottom, anchor: .bottom) }
-            .onChange(of: tutor.lines.count) { reader.scrollTo(Self.bottom, anchor: .bottom) }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 32
+            } action: { _, isAtLatest in
+                atLatest = isAtLatest
+            }
+            // Only the reader's own scrolling decides: content growing below doesn't change the scroll phase.
+            .onScrollPhaseChange { _, phase in
+                if phase == .idle { followsLatest = atLatest }
+            }
+            .onChange(of: tutor.lines.last?.text) {
+                if followsLatest { reader.scrollTo(Self.bottom, anchor: .bottom) }
+            }
+            .onChange(of: tutor.lines.count) {
+                if tutor.lines.last?.speaker == .student { followsLatest = true }
+                if followsLatest { reader.scrollTo(Self.bottom, anchor: .bottom) }
+            }
             .onAppear { reader.scrollTo(Self.bottom, anchor: .bottom) }
         }
     }

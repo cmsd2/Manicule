@@ -199,6 +199,41 @@ final class LeanProverTests: XCTestCase {
 
     // MARK: Proofs only through Lean
 
+    func testTheVoiceIsToldPlainlyWhatTheProverDid() {
+        XCTAssertTrue(TutorSession.proverNews(.object(["proved": .bool(true), "idea": .string("parity")]))
+            .hasPrefix("The prover has finished and Lean checked the proof"))
+        XCTAssertTrue(TutorSession.proverNews(.object(["question": .string("Which version?")])).contains("Ask them now, in your own words: Which version?"))
+        XCTAssertTrue(TutorSession.proverNews(.object(["proved": .bool(false), "failed_step": .string("step 3")])).contains("couldn't confirm"))
+        XCTAssertTrue(TutorSession.proverNews(.object(["error": .string("timed out")])).hasPrefix("The prover stopped with an error"))
+    }
+
+    func testProofRequestsAreRecognisedHoweverTheyArePut() {
+        for asked in ["Show me a proof that the square root of 2 is irrational.",
+                      "Can you help me understand the proof that probability is continuous?",
+                      "generally prove that the square root of 2 is irrational",
+                      "Why is the square root of 2 irrational?",
+                      "show that every bounded monotone sequence converges",
+                      "Explain why the harmonic series diverges.",
+                      "I want to understand how this theorem works"] {
+            XCTAssertTrue(TutorSession.asksForProof(asked), asked)
+        }
+        for asked in ["What's the integral of x cos x from 0 to 1?", "Plot sine of x.", "Provide the derivative of x squared.",
+                      "Can you proofread this paragraph?", "How do I improve this?", "Check that 2 plus 2 is 4."] {
+            XCTAssertFalse(TutorSession.asksForProof(asked), asked)
+        }
+    }
+
+    @MainActor
+    func testOpenAIIsAskedToHoldItsRepliesForTheApp() {
+        let setup: JSONValue = .object(["systemInstruction": .object(["parts": .array([.object(["text": .string("Be brief.")])])])])
+        let held = OpenAIRealtimeClient.sessionUpdate(from: setup, model: "gpt-realtime-2.1", voice: "marin", holdsReplies: true)
+        let detection = held["session"]?["audio"]?["input"]?["turn_detection"]
+        XCTAssertEqual(detection?["create_response"], .bool(false))
+        XCTAssertEqual(detection?["interrupt_response"], .bool(true))
+        let plain = OpenAIRealtimeClient.sessionUpdate(from: setup, model: "m", voice: "marin")
+        XCTAssertNil(plain["session"]?["audio"]?["input"]?["turn_detection"]?["create_response"], "a compatible server answers by itself")
+    }
+
     func testALongStepIsShortenedForTheOutline() {
         XCTAssertEqual(LeanProver.firstSentence(of: "Squaring gives $p^2 = 2q^2$. So $p^2$ is even."), "Squaring gives $p^2 = 2q^2$")
         XCTAssertEqual(LeanProver.firstSentence(of: String(repeating: "a", count: 120)).count, 88)
@@ -259,7 +294,8 @@ final class LeanProverTests: XCTestCase {
         let answer = try! JSONValue.object([
             "proved": .bool(proved), "lean": .string(lean), "summary": .string("By parity."),
             "idea": .string("Parity forces both to be even."),
-            "steps": .array([.object(["lemma": .string("step1"), "title": .string("$p^2$ is even"), "tex": .string("$p^2 = 2q^2$, so $p^2$ is even.")]),
+            "steps": .array([.object(["lemma": .string("step1"), "title": .string("$p^2$ is even"), "tex": .string("$p^2 = 2q^2$, so $p^2$ is even."),
+                                      "formal": .string("$\\forall p, q \\in \\mathbb{Z},\\ p^2 = 2q^2 \\implies 2 \\mid p^2$")]),
                              .object(["lemma": .string("main"), "tex": .string("Hence $p$ is even. The rest follows.")])]),
             "failed_step": .string(proved ? "" : "step2 didn't check"),
         ]).serialized(pretty: false)
@@ -294,6 +330,15 @@ final class LeanProverTests: XCTestCase {
         let output = ProverStubProtocol.proverBodies.last?["input"]?.arrayValue?.first
         XCTAssertEqual(output?["call_id"]?.stringValue, "c1")
         XCTAssertEqual(proof.idea, "Parity forces both to be even.")
+        XCTAssertEqual(proof.steps.first?.formal, "$\\forall p, q \\in \\mathbb{Z},\\ p^2 = 2q^2 \\implies 2 \\mid p^2$")
+        let told = TutorSession.stepsForVoice(proof).arrayValue ?? []
+        XCTAssertEqual(told.count, 2)
+        XCTAssertEqual(told.first?["title"]?.stringValue, "$p^2$ is even")
+        XCTAssertEqual(told.first?["formal"]?.stringValue?.hasPrefix("$\\forall"), true)
+        XCTAssertNil(told.last?["formal"], "a step without one sends none")
+        XCTAssertEqual(TutorSession.stepText(proof, 1),
+                       "Step 1 of 2: $p^2$ is even\n\n$p^2 = 2q^2$, so $p^2$ is even.\n\nFormally: $\\forall p, q \\in \\mathbb{Z},\\ p^2 = 2q^2 \\implies 2 \\mid p^2$")
+        XCTAssertFalse(TutorSession.stepText(proof, 2).contains("Formally"), "no formal line without a formal statement")
         XCTAssertEqual(proof.steps.map(\.title), ["$p^2$ is even", "Hence $p$ is even"], "a missing title is the first sentence")
         XCTAssertEqual(proof.source(of: "step1"), "lemma step1 (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even (p ^ 2) := by rw [h]; exact even_two_mul _")
         XCTAssertEqual(proof.source(of: "main")?.hasPrefix("theorem main"), true)

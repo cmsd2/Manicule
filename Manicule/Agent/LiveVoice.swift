@@ -39,6 +39,13 @@ protocol LiveVoiceClient: AnyObject {
     /// A note from the app that the model answers, such as "the user just started a session".
     func sendText(_ text: String)
     func sendToolResponses(_ responses: [(id: String, name: String, response: JSONValue)])
+    /// Whether the app hears what the user said before the model answers, and so can steer each turn.
+    var steersTurns: Bool { get }
+    /// Lets the model answer the turn the user just finished, with an extra direction for that turn only.
+    func replyToTurn(steering: String?)
+    /// News from the app that the model should act on now, such as work finishing in the background. Unlike `sendText`
+    /// it isn't the user speaking, and it joins a turn the app is holding rather than starting a reply of its own.
+    func notify(_ text: String)
 }
 
 /// Which service the live assistant talks through.
@@ -138,7 +145,9 @@ extension TutorSettings {
             guard let url = liveURL else { return .failure(.noServer) }
             let model = liveModel
             guard !model.isEmpty || liveProvider == .custom else { return .failure(.noServer) }
-            return .success(OpenAIRealtimeClient(endpoint: url, apiKey: key, model: model, voice: liveVoice))
+            // OpenAI's own server holds a reply until the app asks; a compatible server might answer anyway, twice.
+            return .success(OpenAIRealtimeClient(endpoint: url, apiKey: key, model: model, voice: liveVoice,
+                                                 holdsReplies: liveProvider == .openAI))
         }
     }
 }
@@ -167,12 +176,22 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
     private var calls: [LiveVoiceCall] = []
     /// A reply was asked for while one ran; it is asked for again once that one is done.
     private var wantsReply = false
+    /// The server doesn't answer the user by itself: the app reads what they said first, then asks for the reply.
+    private let holdsReplies: Bool
+    /// The user stopped speaking and the app hasn't yet asked for the reply.
+    private var turnWaiting = false
+    private var turnFallback: Task<Void, Never>?
+    /// How long to wait for the transcript before answering without it.
+    nonisolated static let transcriptWait: Duration = .milliseconds(2500)
 
-    init(endpoint: URL, apiKey: String, model: String, voice: String) {
+    var steersTurns: Bool { holdsReplies }
+
+    init(endpoint: URL, apiKey: String, model: String, voice: String, holdsReplies: Bool = false) {
         base = endpoint
         self.apiKey = apiKey
         self.model = model
         self.voice = voice
+        self.holdsReplies = holdsReplies
     }
 
     func connect(setup: JSONValue) {
@@ -189,13 +208,14 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
         self.session = session
         self.task = task
         task.resume()
-        send(Self.sessionUpdate(from: setup, model: model, voice: voice))
+        send(Self.sessionUpdate(from: setup, model: model, voice: voice, holdsReplies: holdsReplies))
         setupSent = true
         reading = Task { [weak self] in await self?.read(task) }
     }
 
     func close() {
         isClosing = true
+        turnFallback?.cancel()
         reading?.cancel()
         task?.cancel(with: .normalClosure, reason: nil)
         session?.invalidateAndCancel()
@@ -219,7 +239,7 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
         }
     }
 
-    static func sessionUpdate(from setup: JSONValue, model: String, voice: String) -> JSONValue {
+    static func sessionUpdate(from setup: JSONValue, model: String, voice: String, holdsReplies: Bool = false) -> JSONValue {
         let instructions = setup["systemInstruction"]?["parts"]?.arrayValue?.compactMap { $0["text"]?.stringValue }.joined(separator: "\n") ?? ""
         let declarations = setup["tools"]?.arrayValue?.flatMap { $0["functionDeclarations"]?.arrayValue ?? [] } ?? []
         let tools: [JSONValue] = declarations.compactMap { declaration in
@@ -237,7 +257,9 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
                 "input": .object([
                     "format": format,
                     "transcription": .object(["model": .string("gpt-4o-mini-transcribe")]),
-                    "turn_detection": .object(["type": .string("server_vad")]),
+                    "turn_detection": .object(holdsReplies
+                        ? ["type": .string("server_vad"), "create_response": .bool(false), "interrupt_response": .bool(true)]
+                        : ["type": .string("server_vad")]),
                 ]),
                 "output": .object(["format": format, "voice": .string(voice)]),
             ]),
@@ -273,6 +295,26 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
             let output = (try? JSONEncoder().encode(response.response)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
             send(.object(["type": .string("conversation.item.create"),
                           "item": .object(["type": .string("function_call_output"), "call_id": .string(response.id), "output": .string(output)])]))
+        }
+        askForReply()
+    }
+
+    func notify(_ text: String) {
+        send(.object(["type": .string("conversation.item.create"),
+                      "item": .object(["type": .string("message"), "role": .string("system"),
+                                       "content": .array([.object(["type": .string("input_text"), "text": .string(text)])])])]))
+        // A held turn's reply, asked for once its transcript arrives, will see this too: asking now would make two.
+        if !turnWaiting { askForReply() }
+    }
+
+    func replyToTurn(steering: String?) {
+        guard holdsReplies, turnWaiting else { return }
+        turnWaiting = false
+        turnFallback?.cancel()
+        if let steering {
+            send(.object(["type": .string("conversation.item.create"),
+                          "item": .object(["type": .string("message"), "role": .string("system"),
+                                           "content": .array([.object(["type": .string("input_text"), "text": .string(steering)])])])]))
         }
         askForReply()
     }
@@ -360,6 +402,11 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
             if let text = event["transcript"]?.stringValue, !text.isEmpty { onEvent?(.studentSaid(text)) }
         case "input_audio_buffer.speech_started":
             onEvent?(.heard(true))
+            if turnWaiting {
+                // They carried on speaking: the reply waits for the end of this, with what came before.
+                turnWaiting = false
+                turnFallback?.cancel()
+            }
             // The server cuts its reply off itself; what is queued to play goes too.
             if responding || lastAudio.map({ Date.now.timeIntervalSince($0) < 20 }) == true {
                 lastAudio = nil
@@ -367,6 +414,17 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
             }
         case "input_audio_buffer.speech_stopped":
             onEvent?(.heard(false))
+            if holdsReplies {
+                // The reply waits for the transcript, so the app can steer it; if none comes, it goes ahead anyway.
+                turnWaiting = true
+                turnFallback?.cancel()
+                turnFallback = Task { [weak self] in
+                    try? await Task.sleep(for: Self.transcriptWait)
+                    guard !Task.isCancelled, let self, self.turnWaiting else { return }
+                    TutorLog.write("No transcript came; answering without it.")
+                    self.replyToTurn(steering: nil)
+                }
+            }
         case "response.function_call_arguments.done":
             guard let name = event["name"]?.stringValue, let id = event["call_id"]?.stringValue else { break }
             let args = event["arguments"]?.stringValue.flatMap { try? JSONDecoder().decode(JSONValue.self, from: Data($0.utf8)) }?.objectValue ?? [:]

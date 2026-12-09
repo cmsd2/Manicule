@@ -80,6 +80,15 @@ struct LeanProofCard: View {
             if isOpen {
                 VStack(alignment: .leading, spacing: Space.x2) {
                     TeXText(text: step.tex, size: 16)
+                    if !step.formal.isEmpty {
+                        VStack(alignment: .leading, spacing: Space.x1) {
+                            Text("Formally")
+                                .font(.caption)
+                                .foregroundStyle(Color.textSecondary)
+                            TeXText(text: step.formal, size: 16)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
                     if let lemma = step.lemma, let source = proof.source(of: lemma) {
                         Button(leanShown.contains(index) ? "Hide the Lean" : "Show the Lean") {
                             withAnimation(.snappy(duration: 0.2)) { toggle(index, in: &leanShown) }
