@@ -454,15 +454,19 @@ struct AssistantPanel: View {
                     .textSelection(.enabled)
             }
         case .shown:
-            TeXText(text: line.text, size: 18)
-                .padding(Space.x3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.ink.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.hairline))
-                .contextMenu {
-                    Button { UIPasteboard.general.string = line.text } label: { Label("Copy TeX", systemImage: "doc.on.doc") }
-                }
-                .accessibilityLabel(Text(line.text))
+            if let proof = line.proof {
+                LeanProofCard(claim: line.claim, proof: proof)
+            } else {
+                TeXText(text: line.text, size: 18)
+                    .padding(Space.x3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.ink.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.hairline))
+                    .contextMenu {
+                        Button { UIPasteboard.general.string = line.text } label: { Label("Copy TeX", systemImage: "doc.on.doc") }
+                    }
+                    .accessibilityLabel(Text(line.text))
+            }
         case .note:
             Text(line.text)
                 .font(.footnote.italic())

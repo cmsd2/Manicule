@@ -61,7 +61,10 @@ final class LeanProverTests: XCTestCase {
                      "arguments": .string(#"{"code":"example : 1 = 1 := rfl"}"#)]),
             .object(["type": .string("function_call"), "name": .string("something_else"), "call_id": .string("c2"), "arguments": .string("{}")]),
         ])])
-        XCTAssertEqual(LeanProver.functionCalls(in: reply), [LeanProver.Call(id: "c1", code: "example : 1 = 1 := rfl")])
+        let calls = LeanProver.functionCalls(in: reply)
+        XCTAssertEqual(calls.map(\.id), ["c1", "c2"])
+        XCTAssertEqual(calls.first?.name, "lean_check")
+        XCTAssertEqual(calls.first?.arguments["code"]?.stringValue, "example : 1 = 1 := rfl")
     }
 
     func testTheFinalAnswerIsTheJSONInTheMessage() {
@@ -107,7 +110,8 @@ final class LeanProverTests: XCTestCase {
     func testTheFirstRequestCarriesTheClaimApproachAndTool() {
         let body = LeanProver.firstRequest(model: "m", effort: "medium", claim: "√2 is irrational", approach: "contradiction", context: "")
         XCTAssertEqual(body["model"]?.stringValue, "m")
-        XCTAssertEqual(body["tools"]?.arrayValue?.first?["name"]?.stringValue, "lean_check")
+        XCTAssertEqual(body["tools"]?.arrayValue?.compactMap { $0["name"]?.stringValue },
+                       ["lean_check", "search_mathlib", "show_progress", "ask_user"])
         let asked = body["input"]?.arrayValue?.first?["content"]?.stringValue ?? ""
         XCTAssertTrue(asked.contains("√2 is irrational") && asked.contains("contradiction"), asked)
         XCTAssertNil(body["previous_response_id"])
@@ -122,9 +126,116 @@ final class LeanProverTests: XCTestCase {
                        .string("none"))
     }
 
+    // MARK: Searching Mathlib
+
+    func testTheSearchProgramTakesOnlySafeFragments() throws {
+        let program = try XCTUnwrap(LeanProver.searchProgram(["Int", " even ", "pow"]))
+        XCTAssertTrue(program.contains(#"let fragments := ["int", "even", "pow"]"#), program)
+        XCTAssertNil(LeanProver.searchProgram([]))
+        XCTAssertNil(LeanProver.searchProgram(["a", "b", "c", "d", "e"]), "at most four")
+        XCTAssertNil(LeanProver.searchProgram(["even\"] ++ IO.println \"x"]), "nothing that could break out of the string")
+    }
+
+    func testSearchResultsAreLeansInfoMessages() throws {
+        let check = try XCTUnwrap(LeanCheck(.object(["ok": .bool(true), "sorries": .array([]), "messages": .array([
+            .object(["severity": .string("info"), "line": .number(2), "text": .string("Int.even_pow : ∀ {m : ℤ} {n : ℕ}, Even (m ^ n) ↔ Even m ∧ n ≠ 0")]),
+        ])])))
+        let results = try JSONValue.parse(Data(LeanProver.searchResults(check).utf8))
+        XCTAssertEqual(results["results"]?.arrayValue?.first?.stringValue?.hasPrefix("Int.even_pow :"), true)
+        let none = try XCTUnwrap(LeanCheck(.object(["ok": .bool(true), "sorries": .array([]), "messages": .array([])])))
+        XCTAssertNotNil(try JSONValue.parse(Data(LeanProver.searchResults(none).utf8))["hint"])
+    }
+
+    // MARK: Names Lean didn't know
+
+    private func check(_ errors: [String]) throws -> LeanCheck {
+        try XCTUnwrap(LeanCheck(.object(["ok": .bool(false), "sorries": .array([]), "messages": .array(errors.map {
+            .object(["severity": .string("error"), "line": .number(1), "text": .string($0)])
+        })])))
+    }
+
+    func testUnknownNamesAreReadFromLeansErrors() throws {
+        let errors = try check([
+            "Unknown constant `Int.odd_pow_of_odd`",
+            "unknown identifier 'Real.irrational_sqrt_two'",
+            "Function expected at\n  irrational\nbut this term has type\n  ?m.1\n\nNote: Expected a function",
+            "type mismatch\n  h\nhas type\n  p = q",
+        ])
+        XCTAssertEqual(LeanClient.unknownNames(in: errors), ["Int.odd_pow_of_odd", "Real.irrational_sqrt_two", "irrational"])
+    }
+
+    func testANameIsSearchedForByItsLongestParts() {
+        XCTAssertEqual(LeanClient.fragments(of: "Int.odd_pow_of_odd"), ["odd", "pow"])
+        XCTAssertEqual(LeanClient.fragments(of: "Real.irrational_sqrt_two"), ["irrational", "sqrt", "two"])
+        XCTAssertEqual(LeanClient.fragments(of: "irrational"), ["irrational"])
+    }
+
+    func testFeedbackOffersTheNamesLeanHas() throws {
+        let feedback = try JSONValue.parse(Data(LeanProver.feedback(try check(["Unknown constant `Int.odd_pow_of_odd`"]),
+                                                                    suggestions: ["for Int.odd_pow_of_odd: Int.odd_pow : …"]).utf8))
+        XCTAssertEqual(feedback["did_you_mean"]?.arrayValue?.count, 1)
+    }
+
+    @MainActor
+    func testTheVoiceModelIsToldToRetryWithAKnownName() throws {
+        let reply = TutorSession.leanReply(try check(["Unknown identifier `irrational`"]), suggestions: ["for irrational: Irrational : ℝ → Prop"])
+        XCTAssertEqual(reply["did_you_mean"]?.arrayValue?.first?.stringValue, "for irrational: Irrational : ℝ → Prop")
+        XCTAssertTrue(reply["meaning"]?.stringValue?.contains("call lean_check again") == true)
+    }
+
+    func testTheProverIsToldWhatLeanCalledTheName() async throws {
+        reset([Self.check("c1", "example (p : ℤ) (h : Odd p) : Odd (p^2) := Int.odd_pow_of_odd h 2"),
+               Self.answer(proved: false, lean: "")]) { code in
+            code.contains("#eval show CommandElabM")
+                ? #"{"ok":true,"messages":[{"severity":"info","line":2,"column":0,"text":"Odd.pow : ∀ {a : α} {n : ℕ}, Odd a → Odd (a ^ n)"}],"sorries":[],"elapsed_s":5}"#
+                : #"{"ok":false,"messages":[{"severity":"error","line":1,"column":0,"text":"Unknown constant `Int.odd_pow_of_odd`"}],"sorries":[],"elapsed_s":0.1}"#
+        }
+        _ = try await prover().start(claim: "c", approach: "a", context: "")
+        XCTAssertTrue(ProverStubProtocol.leanCodes.last?.contains(#"let fragments := ["odd", "pow"]"#) == true, "searched for the name")
+        let output = ProverStubProtocol.proverBodies.last?["input"]?.arrayValue?.first?["output"]?.stringValue ?? ""
+        let feedback = try JSONValue.parse(Data(output.utf8))
+        XCTAssertEqual(feedback["did_you_mean"]?.arrayValue?.first?.stringValue?.hasPrefix("for Int.odd_pow_of_odd: Odd.pow"), true)
+    }
+
+    // MARK: Proofs only through Lean
+
+    func testALongStepIsShortenedForTheOutline() {
+        XCTAssertEqual(LeanProver.firstSentence(of: "Squaring gives $p^2 = 2q^2$. So $p^2$ is even."), "Squaring gives $p^2 = 2q^2$")
+        XCTAssertEqual(LeanProver.firstSentence(of: String(repeating: "a", count: 120)).count, 88)
+    }
+
+    func testStepLeanStopsAtTheNextDeclaration() {
+        let proof = LeanProof(proved: true, statement: "", steps: [], lean: """
+        @[simp] lemma step1 : 1 = 1 := by
+          rfl
+
+        lemma step2 : 2 = 2 := rfl
+        theorem main : True := trivial
+        """, summary: "", failedStep: nil, checks: 1)
+        XCTAssertEqual(proof.source(of: "step1"), "@[simp] lemma step1 : 1 = 1 := by\n  rfl")
+        XCTAssertEqual(proof.source(of: "step2"), "lemma step2 : 2 = 2 := rfl")
+    }
+
+    func testAnUncheckedProofIsRecognised() {
+        let proof = """
+        \\begin{aligned}&\\text{Assume } \\sqrt{2} = \\frac{p}{q} \\text{ with } \\gcd(p,q)=1.\\\\
+        &2 = \\frac{p^2}{q^2} \\implies p^2 = 2q^2.\\\\
+        &\\text{So } p^2 \\text{ is even, hence } p \\text{ is even.}\\\\
+        &\\text{Thus } q \\text{ is even, a contradiction.}\\end{aligned}
+        """
+        XCTAssertTrue(TutorSession.looksLikeProof(proof))
+        let derivation = """
+        \\int_0^1 x\\cos x\\,dx = \\big[x\\sin x\\big]_0^1 - \\int_0^1 \\sin x\\,dx\\\\
+        = \\sin 1 + \\cos 1 - 1 \\approx 0.3818
+        """
+        XCTAssertFalse(TutorSession.looksLikeProof(derivation))
+        XCTAssertFalse(TutorSession.looksLikeProof("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"))
+    }
+
     // MARK: The loop
 
-    private func prover() -> LeanProver {
+    private func prover(budget: LeanProver.Budget = LeanProver.Budget(),
+                        progress: @escaping @Sendable (LeanProver.Progress) async -> Void = { _ in }) -> LeanProver {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ProverStubProtocol.self]
         let session = URLSession(configuration: configuration)
@@ -132,22 +243,24 @@ final class LeanProverTests: XCTestCase {
             AWSCredentials(accessKeyID: "AKIDEXAMPLE", secretAccessKey: "secret")
         }
         lean.session = session
-        var prover = LeanProver(lean: lean, key: "test-key", model: "m")
-        prover.session = session
-        return prover
+        return LeanProver(lean: lean, key: "test-key", model: "m", session: session, budget: budget, progress: progress)
     }
 
-    private static func call(_ id: String, _ code: String) -> String {
-        let arguments = String(decoding: try! JSONValue.object(["code": .string(code)]).serialized(pretty: false), as: UTF8.self)
-        let item = try! JSONValue.object(["type": .string("function_call"), "name": .string("lean_check"), "call_id": .string(id),
-                                          "arguments": .string(arguments)]).serialized(pretty: false)
+    private static func call(_ id: String, _ arguments: JSONValue, name: String = "lean_check") -> String {
+        let encoded = String(decoding: try! arguments.serialized(pretty: false), as: UTF8.self)
+        let item = try! JSONValue.object(["type": .string("function_call"), "name": .string(name), "call_id": .string(id),
+                                          "arguments": .string(encoded)]).serialized(pretty: false)
         return #"{"id":"\#(id)-reply","output":[\#(String(decoding: item, as: UTF8.self))]}"#
     }
+
+    private static func check(_ id: String, _ code: String) -> String { call(id, .object(["code": .string(code)])) }
 
     private static func answer(proved: Bool, lean: String) -> String {
         let answer = try! JSONValue.object([
             "proved": .bool(proved), "lean": .string(lean), "summary": .string("By parity."),
-            "steps": .array([.object(["lemma": .string("step1"), "tex": .string("$p^2 = 2q^2$, so $p^2$ is even.")])]),
+            "idea": .string("Parity forces both to be even."),
+            "steps": .array([.object(["lemma": .string("step1"), "title": .string("$p^2$ is even"), "tex": .string("$p^2 = 2q^2$, so $p^2$ is even.")]),
+                             .object(["lemma": .string("main"), "tex": .string("Hence $p$ is even. The rest follows.")])]),
             "failed_step": .string(proved ? "" : "step2 didn't check"),
         ]).serialized(pretty: false)
         let message = try! JSONValue.object(["type": .string("message"), "content": .array([
@@ -163,18 +276,30 @@ final class LeanProverTests: XCTestCase {
         ProverStubProtocol.leanCodes = []
     }
 
+    private func finished(_ outcome: LeanProver.Outcome) throws -> LeanProof {
+        guard case .finished(let proof) = outcome else { throw XCTSkip("expected a finished proof, got \(outcome)") }
+        return proof
+    }
+
     func testAProofIsKeptWhenTheAppsOwnCheckPasses() async throws {
-        reset([Self.call("c1", "first try"), Self.answer(proved: true, lean: Self.goodLean)])
-        let proof = try await prover().prove(claim: "p² = 2q² gives p² even", approach: "rewrite", context: "")
+        reset([Self.check("c1", "first try"), Self.answer(proved: true, lean: Self.goodLean)])
+        let proof = try finished(try await prover().start(claim: "p² = 2q² gives p² even", approach: "rewrite", context: ""))
         XCTAssertTrue(proof.proved)
         XCTAssertEqual(proof.checks, 1)
         XCTAssertEqual(ProverStubProtocol.leanCodes, ["first try", Self.goodLean], "the prover's check, then the app's own")
         XCTAssertEqual(proof.statement, "(p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even (p ^ 2)")
         XCTAssertEqual(ProverStubProtocol.proverBodies.last?["previous_response_id"]?.stringValue, "c1-reply")
+        XCTAssertEqual(ProverStubProtocol.proverBodies.first?["reasoning"]?["effort"]?.stringValue, "medium", "plans with more thought")
+        XCTAssertEqual(ProverStubProtocol.proverBodies.last?["reasoning"]?["effort"]?.stringValue, "low", "fixes with less")
         let output = ProverStubProtocol.proverBodies.last?["input"]?.arrayValue?.first
         XCTAssertEqual(output?["call_id"]?.stringValue, "c1")
+        XCTAssertEqual(proof.idea, "Parity forces both to be even.")
+        XCTAssertEqual(proof.steps.map(\.title), ["$p^2$ is even", "Hence $p$ is even"], "a missing title is the first sentence")
+        XCTAssertEqual(proof.source(of: "step1"), "lemma step1 (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even (p ^ 2) := by rw [h]; exact even_two_mul _")
+        XCTAssertEqual(proof.source(of: "main")?.hasPrefix("theorem main"), true)
+        XCTAssertNil(proof.source(of: "step9"))
         let shown = TutorSession.provenText(claim: "the claim", proof: proof)
-        XCTAssertTrue(shown.hasPrefix("Proof of the claim, checked in Lean\n\n1. $p^2 = 2q^2$"), shown)
+        XCTAssertTrue(shown.hasPrefix("Proof of the claim, checked in Lean\n\nParity forces both to be even.\n\n1. $p^2 = 2q^2$"), shown)
         XCTAssertTrue(shown.hasSuffix("Lean checked: (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even (p ^ 2)"), shown)
         XCTAssertFalse(shown.contains("lemma step1"), "the Lean file stays out of the panel")
     }
@@ -183,27 +308,53 @@ final class LeanProverTests: XCTestCase {
         reset([Self.answer(proved: true, lean: Self.goodLean)]) { _ in
             #"{"ok":false,"messages":[{"severity":"error","line":1,"column":0,"text":"type mismatch"}],"sorries":[],"elapsed_s":0.1}"#
         }
-        let proof = try await prover().prove(claim: "c", approach: "a", context: "")
+        let proof = try finished(try await prover().start(claim: "c", approach: "a", context: ""))
         XCTAssertFalse(proof.proved)
         XCTAssertNotNil(proof.failedStep)
     }
 
     func testAClaimedProofWithASorryIsNotKept() async throws {
         reset([Self.answer(proved: true, lean: Self.goodLean + "\nlemma step2 : False := by sorry")])
-        let proof = try await prover().prove(claim: "c", approach: "a", context: "")
+        let proof = try finished(try await prover().start(claim: "c", approach: "a", context: ""))
         XCTAssertFalse(proof.proved)
         XCTAssertTrue(ProverStubProtocol.leanCodes.isEmpty, "refused before asking Lean")
     }
 
-    func testTheProverIsStoppedAfterItsChecks() async throws {
-        reset([Self.call("c1", "a"), Self.call("c2", "b"), Self.call("c3", "c"), Self.answer(proved: false, lean: "lemma step1 : True := trivial")])
-        var prover = prover()
-        prover.maxChecks = 2
-        let proof = try await prover.prove(claim: "c", approach: "a", context: "")
+    func testTheProverIsStoppedWhenItsBudgetIsSpent() async throws {
+        reset([Self.check("c1", "a"), Self.check("c2", "b"), Self.check("c3", "c"), Self.answer(proved: false, lean: "lemma step1 : True := trivial")])
+        var budget = LeanProver.Budget()
+        budget.checks = 2
+        let proof = try finished(try await prover(budget: budget).start(claim: "c", approach: "a", context: ""))
         XCTAssertFalse(proof.proved)
         XCTAssertEqual(proof.checks, 2)
         XCTAssertEqual(ProverStubProtocol.leanCodes, ["a", "b"], "the third call was refused, not run")
         XCTAssertEqual(ProverStubProtocol.proverBodies.last?["tool_choice"], .string("none"))
+    }
+
+    func testAQuestionPausesTheProofAndTheAnswerResumesIt() async throws {
+        reset([Self.call("q1", .object(["question": .string("By contradiction or by the rational root theorem?")]), name: "ask_user"),
+               Self.answer(proved: true, lean: Self.goodLean)])
+        let prover = prover()
+        guard case .question(let question) = try await prover.start(claim: "c", approach: "", context: "") else {
+            return XCTFail("expected a question")
+        }
+        XCTAssertEqual(question, "By contradiction or by the rational root theorem?")
+        XCTAssertEqual(ProverStubProtocol.proverBodies.count, 1, "nothing more is asked while it waits")
+        let proof = try finished(try await prover.answer("By contradiction"))
+        XCTAssertTrue(proof.proved)
+        let resumed = ProverStubProtocol.proverBodies.last
+        XCTAssertEqual(resumed?["previous_response_id"]?.stringValue, "q1-reply")
+        XCTAssertEqual(resumed?["input"]?.arrayValue?.first?["call_id"]?.stringValue, "q1")
+        XCTAssertEqual(resumed?["input"]?.arrayValue?.first?["output"]?.stringValue, #"{"answer": "By contradiction"}"#)
+    }
+
+    func testProgressReachesThePanel() async throws {
+        reset([Self.call("p1", .object(["text": .string("Plan: parity of $p$ and $q$.")]), name: "show_progress"),
+               Self.check("c1", "x"), Self.answer(proved: false, lean: "")])
+        let seen = Seen()
+        _ = try await prover { await seen.add($0) }.start(claim: "c", approach: "a", context: "")
+        let steps = await seen.steps
+        XCTAssertEqual(steps, [.note("Plan: parity of $p$ and $q$."), .checking(1)])
     }
 
     @MainActor
@@ -212,4 +363,9 @@ final class LeanProverTests: XCTestCase {
         XCTAssertTrue(with.contains("prove_in_lean"))
         XCTAssertFalse(TutorSession.instructions(for: .assistant, checksInLean: true, provesInLean: false).contains("prove_in_lean"))
     }
+}
+
+private actor Seen {
+    var steps: [LeanProver.Progress] = []
+    func add(_ step: LeanProver.Progress) { steps.append(step) }
 }

@@ -287,6 +287,50 @@ struct LeanClient: Sendable {
     }
 }
 
+// MARK: Names Lean didn't know
+
+extension LeanClient {
+    /// The names Lean didn't recognise: unknown identifiers and constants, and a lower-case name Lean took for a variable
+    /// because nothing by that name exists, as `irrational` for `Irrational`.
+    static func unknownNames(in check: LeanCheck) -> [String] {
+        var names: [String] = []
+        for message in check.messages where message.isError {
+            let text = message.text
+            for pattern in [#"[Uu]nknown (?:identifier|constant|namespace) [`'‘]([^`'’\s]+)[`'’]"#,
+                            #"Function expected at\s+([A-Za-z_][A-Za-z0-9_.']*)\s+but this term has type\s+\?m"#] {
+                guard let regex = try? NSRegularExpression(pattern: pattern),
+                      let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                      let range = Range(match.range(at: 1), in: text) else { continue }
+                let name = String(text[range])
+                if !names.contains(name) { names.append(name) }
+            }
+        }
+        return names
+    }
+
+    /// What to search Mathlib for to find a name like `name`: the longest parts of its last component.
+    static func fragments(of name: String) -> [String] {
+        let last = name.split(separator: ".").last.map(String.init) ?? name
+        var parts: [String] = []
+        for part in last.lowercased().split(separator: "_").map(String.init) where !parts.contains(part) { parts.append(part) }
+        let useful = parts.filter { $0.count >= 3 }
+        return Array((useful.isEmpty ? parts : useful).sorted { $0.count > $1.count }.prefix(3))
+    }
+
+    /// Mathlib names, with their statements, that might be what the code meant where Lean didn't know a name. Empty when
+    /// every name was known; each search takes a few seconds.
+    func suggestions(for check: LeanCheck, limit: Int = 8) async -> [String] {
+        var found: [String] = []
+        for name in Self.unknownNames(in: check).prefix(2) {
+            guard let program = LeanProver.searchProgram(Self.fragments(of: name), limit: limit),
+                  let result = try? await self.check(program) else { continue }
+            let hits = result.messages.filter { $0.severity == "info" }.map { String($0.text.prefix(300)) }
+            found += hits.map { "for \(name): \($0)" }
+        }
+        return found
+    }
+}
+
 // MARK: Settings
 
 /// Where the Lean service is and the keys that reach it, as set in Settings › Lean. The address and region aren't secret;

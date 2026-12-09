@@ -207,6 +207,21 @@ final class LeanServiceTests: XCTestCase {
         XCTAssertEqual(LeanStubProtocol.seen.count, 1)
     }
 
+    // MARK: Sound held while connecting
+
+    func testSoundHeardWhileConnectingIsKeptInOrderUpToALimit() {
+        var held = HeldAudio()
+        held.limit = 10
+        held.append(Data([1, 2, 3, 4]))
+        held.append(Data([5, 6, 7, 8]))
+        XCTAssertEqual(held.bytes, 8)
+        held.append(Data([9, 10, 11, 12]))
+        XCTAssertEqual(held.chunks, [Data([5, 6, 7, 8]), Data([9, 10, 11, 12])], "the oldest goes first")
+        XCTAssertEqual(held.drain(), [Data([5, 6, 7, 8]), Data([9, 10, 11, 12])])
+        XCTAssertTrue(held.drain().isEmpty)
+        XCTAssertEqual(held.bytes, 0)
+    }
+
     // MARK: What the voice model is told
 
     @MainActor

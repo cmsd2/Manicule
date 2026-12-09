@@ -21,6 +21,9 @@ final class TutorSession: AudioSessionUser {
         let speaker: Speaker
         var text: String
         let time: Date
+        /// A proof Lean checked, which the panel shows as an outline; `text` holds it in full for transcripts.
+        var proof: LeanProof?
+        var claim = ""
     }
 
     /// The part of a page the tutor was last shown, in page points. Its tools place marks in this picture's terms.
@@ -141,6 +144,14 @@ final class TutorSession: AudioSessionUser {
     @ObservationIgnored private var checksInLean = false
     /// Whether this connection has prove_in_lean: Lean is set up and there is an OpenAI key for the prover.
     @ObservationIgnored private var provesInLean = false
+    /// A proof the prover is working on and has paused to ask the user about, carried on by answer_prover.
+    @ObservationIgnored private var prover: LeanProver?
+    @ObservationIgnored private var proverClaim = ""
+    @ObservationIgnored private var proverStarted = Date.now
+    /// The panel line that shows where the prover is, updated in place.
+    @ObservationIgnored private var proverLine: UUID?
+    /// What the microphone heard while the connection was being set up, sent once it is.
+    @ObservationIgnored private var heldAudio = HeldAudio()
     @ObservationIgnored private var reconnects = 0
     @ObservationIgnored private var watcher: Task<Void, Never>?
     @ObservationIgnored private var speakingCheck: Task<Void, Never>?
@@ -346,6 +357,14 @@ final class TutorSession: AudioSessionUser {
         }
         client.onEvent = { [weak self] event in self?.handle(event) }
         self.client = client
+        // The microphone starts now rather than once the connection is ready, a second or two later, so what the user
+        // says straight after pressing Start is held and sent instead of lost.
+        // A reconnect keeps what was held since the connection dropped.
+        if audio == nil {
+            heldAudio = HeldAudio()
+            startAudio()
+        }
+        guard isActive else { return }
         client.connect(setup: setup())
     }
 
@@ -357,6 +376,11 @@ final class TutorSession: AudioSessionUser {
             TutorLog.write("Setup complete.")
             setupDone = true
             reconnects = 0
+            let held = heldAudio.drain()
+            if !held.isEmpty {
+                TutorLog.write("Sending \(held.count) pieces of sound the microphone heard while connecting.")
+                for chunk in held { client?.sendAudio(chunk) }
+            }
             if audio == nil { startAudio() }
             if state != .connecting, isActive {
                 // Back after a dropped connection.
@@ -434,7 +458,8 @@ final class TutorSession: AudioSessionUser {
         case .toolCalls(let calls):
             TutorLog.write("Tool calls: \(calls.map { "\($0.name) \(Self.logText($0.args))" }.joined(separator: "; ")).")
             settle()
-            work = calls.contains { $0.name == Tool.thinkHard.rawValue || $0.name == Tool.proveInLean.rawValue } ? .deliberating : .acting
+            let long: Set<String> = [Tool.thinkHard.rawValue, Tool.proveInLean.rawValue, Tool.answerProver.rawValue]
+            work = calls.contains { long.contains($0.name) } ? .deliberating : .acting
             Task { await answer(calls) }
         case .toolCancelled:
             break
@@ -533,7 +558,10 @@ final class TutorSession: AudioSessionUser {
     private func startAudio() {
         let audio = TutorAudio()
         audio.isMuted = isMuted
-        audio.onChunk = { [weak self] chunk in self?.client?.sendAudio(chunk) }
+        audio.onChunk = { [weak self] chunk in
+            guard let self else { return }
+            if self.setupDone { self.client?.sendAudio(chunk) } else { self.heldAudio.append(chunk) }
+        }
         audio.onLevel = { [weak self] level in
             guard let self else { return }
             // Moves quickly up and slowly down, like a meter.
@@ -879,6 +907,7 @@ final class TutorSession: AudioSessionUser {
         show(notice: String(localized: "Checking in Lean"))
         do {
             let check = try await lean.check(code)
+            let suggestions = check.isClean ? [] : await lean.suggestions(for: check, limit: 6)
             TutorLog.write("Lean answered in \(Int(Date.now.timeIntervalSince(started))) s: \(check.isClean ? "checked" : check.ok ? "open goals" : "errors"), \(check.messages.count) messages.")
             if check.isClean {
                 let shown = code.contains("$") ? "" : "\n\n" + code
@@ -886,7 +915,7 @@ final class TutorSession: AudioSessionUser {
             } else {
                 append(String(localized: "Lean didn't confirm \(claim.isEmpty ? String(localized: "it") : claim)."), by: .note)
             }
-            return Self.leanReply(check)
+            return Self.leanReply(check, suggestions: suggestions)
         } catch {
             TutorLog.write("Lean failed after \(Int(Date.now.timeIntervalSince(started))) s: \(error.localizedDescription)")
             append(String(localized: "Couldn't check in Lean: \(error.localizedDescription)"), by: .note)
@@ -894,39 +923,104 @@ final class TutorSession: AudioSessionUser {
         }
     }
 
-    /// Hands a proof to the prover, which checks every step in Lean. A proof that checked goes in the panel, step by step,
-    /// with the Lean statement it proves; one that didn't gets a note saying which step failed, and nothing else.
+    /// Hands a proof to the prover, which checks every step in Lean and shows its progress in the panel. A proof that
+    /// checked goes in the panel, step by step, with the Lean statement it proves; one that didn't gets a note saying
+    /// which step failed, and nothing else.
     private func proveInLean(_ claim: String, approach: String, context: String) async -> JSONValue {
         guard let lean = LeanSettings.client(), let key = AIKeys.read(.openAI) else {
             return .object(["error": .string("Lean or the OpenAI key isn't set up. Say you can't prove it in Lean now.")])
         }
-        let started = Date.now
         TutorLog.write("Proving in Lean with \(LeanProver.model): \(TutorLog.quote(claim, limit: 200)), by \(TutorLog.quote(approach, limit: 120))")
-        show(notice: String(localized: "Working it out in Lean"))
+        let prover = LeanProver(lean: lean, key: key) { [weak self] step in await self?.showProverProgress(step) }
+        self.prover = prover
+        proverClaim = claim
+        proverStarted = .now
+        proverLine = nil
+        showProverProgress(.note(String(localized: "Handing the proof to the prover")))
+        return await proverOutcome { try await prover.start(claim: claim, approach: approach, context: context) }
+    }
+
+    private func answerProver(_ answer: String) async -> JSONValue {
+        guard let prover else {
+            return .object(["error": .string("The prover isn't waiting for an answer. Call prove_in_lean to start a proof.")])
+        }
+        TutorLog.write("Answering the prover: \(TutorLog.quote(answer, limit: 200))")
+        showProverProgress(.note(String(localized: "Carrying on with your answer")))
+        return await proverOutcome { try await prover.answer(answer) }
+    }
+
+    /// Runs the prover until it finishes or asks something, and tells the live model what happened.
+    private func proverOutcome(_ work: () async throws -> LeanProver.Outcome) async -> JSONValue {
+        let claim = proverClaim
+        let seconds = { Int(Date.now.timeIntervalSince(self.proverStarted)) }
         do {
-            let proof = try await LeanProver(lean: lean, key: key).prove(claim: claim, approach: approach, context: context) { [weak self] checks in
-                await self?.show(notice: String(localized: "Checking in Lean (\(checks))"))
+            switch try await work() {
+            case .question(let question):
+                TutorLog.write("The prover asks: \(TutorLog.quote(question, limit: 300))")
+                showProverProgress(.note(String(localized: "The prover asks: \(question)")))
+                return .object(["question": .string(question),
+                                "delivered": .string("The prover is waiting. Ask the user this in your own words, then call answer_prover with their answer.")])
+            case .finished(let proof):
+                prover = nil
+                TutorLog.write("The prover finished in \(seconds()) s after \(proof.checks) checks: \(proof.proved ? "proved" : "not proved"). Lean:\n\(proof.lean)")
+                if proof.proved {
+                    showProverProgress(.note(String(localized: "Proved in \(seconds()) s, with \(proof.checks) Lean checks")))
+                    // An outline that unfolds step by step, down to the Lean behind each step.
+                    lines.append(Line(speaker: .shown, text: Self.provenText(claim: claim, proof: proof), time: .now, proof: proof, claim: claim))
+                    return .object(["proved": .bool(true), "idea": .string(proof.idea), "steps": .number(Double(proof.steps.count)),
+                                    "delivered": .string("The proof is in the panel as an outline the user can open step by step, and Lean checked every step. Don't read the proof aloud or show it again. Say only the idea, in one sentence, then offer to go through it with them.")])
+                }
+                showProverProgress(.note(String(localized: "Lean couldn't confirm a proof: \(proof.failedStep ?? String(localized: "the prover ran out of time"))")))
+                return .object(["proved": .bool(false), "failed_step": .string(proof.failedStep ?? ""), "summary": .string(proof.summary),
+                                "delivered": .string("Nothing was shown as proved. Say which step Lean couldn't confirm and offer another approach; don't present a proof yourself.")])
             }
-            TutorLog.write("The prover finished in \(Int(Date.now.timeIntervalSince(started))) s after \(proof.checks) checks: \(proof.proved ? "proved" : "not proved"). Lean:\n\(proof.lean)")
-            if proof.proved {
-                // The proof as the student reads it; the Lean behind it is in the log, not the panel.
-                append(Self.provenText(claim: claim, proof: proof), by: .shown)
-                return .object(["proved": .bool(true), "summary": .string(proof.summary),
-                                "delivered": .string("The proof is in the panel, step by step, and Lean checked every step. Don't show it again; say in a sentence or two what was proved.")])
-            }
-            append(String(localized: "Lean couldn't confirm a proof of \(claim): \(proof.failedStep ?? String(localized: "it ran out of attempts"))"), by: .note)
-            return .object(["proved": .bool(false), "failed_step": .string(proof.failedStep ?? ""), "summary": .string(proof.summary),
-                            "delivered": .string("Nothing was shown as proved. Say which step Lean couldn't confirm and offer another approach; don't present a proof yourself.")])
         } catch {
-            TutorLog.write("The prover failed after \(Int(Date.now.timeIntervalSince(started))) s: \(error.localizedDescription)")
-            append(String(localized: "Couldn't work it out in Lean: \(error.localizedDescription)"), by: .note)
+            prover = nil
+            TutorLog.write("The prover failed after \(seconds()) s: \(error.localizedDescription)")
+            showProverProgress(.note(String(localized: "The prover stopped: \(error.localizedDescription)")))
             return .object(["error": .string("The prover failed: \(error.localizedDescription) Say so; don't present a proof yourself.")])
         }
+    }
+
+    /// Keeps one panel line up to date with what the prover is doing, as a coding agent's status line does.
+    private func showProverProgress(_ step: LeanProver.Progress) {
+        let text: String
+        switch step {
+        case .checking(let count): text = String(localized: "Prover: checking in Lean (\(count))")
+        case .searching(let words): text = String(localized: "Prover: searching Mathlib for \(words)")
+        case .note(let said): text = String(localized: "Prover: \(said)")
+        }
+        if case .note = step { TutorLog.write(text) }
+        show(notice: text)
+        if let id = proverLine, let index = lines.firstIndex(where: { $0.id == id }) {
+            // A note from the prover stays; checks and searches only update the line beneath it.
+            if case .note = step {
+                proverLine = nil
+            } else {
+                lines[index].text = text
+                return
+            }
+        }
+        append(text, by: .note)
+        if case .note = step { return }
+        proverLine = lines.last?.id
+    }
+
+    /// Whether maths the live model wants to show reads as a proof: several steps, with the words proofs are made of.
+    /// A derivation or a calculation passes; "Assume …, hence …, a contradiction" doesn't.
+    nonisolated static func looksLikeProof(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let markers = ["assume", "suppose", "contradiction", "therefore", "hence", "thus", "it follows", "∎", "q.e.d", "qed",
+                       "lowest terms", "by induction", "inductive step", "base case", "without loss of generality", "proof"]
+        let found = markers.filter { lower.contains($0) }.count
+        let steps = lower.components(separatedBy: "\\\\").count + lower.components(separatedBy: "\n").count - 2
+        return (found >= 2 && steps >= 2) || found >= 3
     }
 
     /// A checked proof as the panel shows it: the claim, the numbered steps, and the Lean statement they prove.
     nonisolated static func provenText(claim: String, proof: LeanProof) -> String {
         var lines = [String(localized: "Proof of \(claim), checked in Lean")]
+        if !proof.idea.isEmpty { lines.append(proof.idea) }
         lines += proof.steps.enumerated().map { "\($0.offset + 1). \($0.element.tex)" }
         if !proof.statement.isEmpty, !proof.statement.contains("$") {
             lines.append(String(localized: "Lean checked: \(proof.statement)"))
@@ -935,7 +1029,7 @@ final class TutorSession: AudioSessionUser {
     }
 
     /// What the live model hears of a check: whether it passed, and enough of Lean's errors and open goals to fix the code.
-    static func leanReply(_ check: LeanCheck) -> JSONValue {
+    static func leanReply(_ check: LeanCheck, suggestions: [String] = []) -> JSONValue {
         func located(_ line: Int?, _ text: String) -> JSONValue {
             .string((line.map { "line \($0): " } ?? "") + String(text.prefix(600)))
         }
@@ -944,11 +1038,16 @@ final class TutorSession: AudioSessionUser {
         if !errors.isEmpty { reply["errors"] = .array(Array(errors)) }
         let goals = check.sorries.prefix(5).map { located($0.line, $0.goal) }
         if !goals.isEmpty { reply["open_goals"] = .array(Array(goals)) }
+        if !suggestions.isEmpty {
+            reply["did_you_mean"] = .array(suggestions.map { .string($0) })
+        }
         reply["meaning"] = .string(
             check.isClean ? "Lean accepted every step, with no errors and no sorry. The Lean is in the panel. Now show the proof with show_math, step by step, say Lean checked it, and if the Lean statement differs from what the user said, say how."
             : check.timedOut ? "Lean ran out of time. It isn't checked: say so."
             : check.ok ? "The code compiles but leaves goals open (sorry), so it isn't checked: say so."
-            : "Lean found errors, so it isn't checked: the errors' line numbers say which step Lean didn't accept. Don't present the proof yet. Retry that step once with another tactic or a corrected step; if it still fails, show only the steps Lean accepted and say which step you couldn't confirm.")
+            : suggestions.isEmpty
+            ? "Lean found errors, so it isn't checked. Fix the Lean and call lean_check again, or say Lean didn't confirm it."
+            : "Lean didn't know a name you used. did_you_mean lists Mathlib's names that match, with their statements: call lean_check again now using the right one, before you say anything about the result.")
         return .object(reply)
     }
 
@@ -968,6 +1067,10 @@ final class TutorSession: AudioSessionUser {
             guard let claim = args["claim"]?.stringValue, !claim.isEmpty else { return Self.badArguments }
             return await proveInLean(claim, approach: args["approach"]?.stringValue ?? "", context: args["context"]?.stringValue ?? "")
         }
+        if tool == .answerProver {
+            guard let answer = args["answer"]?.stringValue, !answer.isEmpty else { return Self.badArguments }
+            return await answerProver(answer)
+        }
         if tool == .leanCheck {
             guard let code = args["code"]?.stringValue, !code.isEmpty else { return Self.badArguments }
             return await checkInLean(code, claim: args["claim"]?.stringValue ?? "")
@@ -984,6 +1087,11 @@ final class TutorSession: AudioSessionUser {
             editor.addGraph(graph)
             append("(\(tool.spoken))", by: .note)
             return .string("The graph of \(functions.joined(separator: ", ")) is on the page, in the middle of what the user sees. It is theirs to move, resize or edit; don't draw it again.")
+        }
+        if provesInLean, [.show, .write, .writeMath].contains(tool),
+           Self.looksLikeProof([args["latex"]?.stringValue, args["text"]?.stringValue].compactMap { $0 }.joined(separator: "\n")) {
+            TutorLog.write("Refused \(tool.rawValue): it looks like a proof Lean hasn't checked.")
+            return .object(["error": .string("That looks like a proof, and the user must only see proofs Lean has checked. Nothing was shown. Agree the approach with the user if there's a choice, then call prove_in_lean; it shows the checked proof itself.")])
         }
         if tool == .show {
             let latex = args["latex"]?.stringValue ?? "", text = args["text"]?.stringValue ?? ""
@@ -1007,7 +1115,7 @@ final class TutorSession: AudioSessionUser {
         }
         let shape: AgentMark.Shape?
         switch tool {
-        case .look, .thinkHard, .plot, .leanCheck, .proveInLean:
+        case .look, .thinkHard, .plot, .leanCheck, .proveInLean, .answerProver:
             shape = nil
         case .show:
             shape = nil
@@ -1123,8 +1231,66 @@ final class TutorSession: AudioSessionUser {
             append("Want it written under your line?", by: .tutor)
             // As sent in a real session: an aligned block between single dollar signs, over several lines.
             append(Self.delimited("$\\begin{aligned}\nx + y &= 10 \\\\\n5x - 3y &= 5 \\\\\n8x &= 35 \\\\\nx &= \\frac{35}{8} \\\\\ny &= \\frac{45}{8}\n\\end{aligned}$"), by: .shown)
+            append("Prove that the square root of 2 is irrational.", by: .student)
+            lines.append(Line(speaker: .shown, text: Self.provenText(claim: "$\\sqrt 2$ is irrational", proof: Self.demoProof), time: .now,
+                              proof: Self.demoProof, claim: "$\\sqrt 2$ is irrational"))
         }
     }
+
+    /// The proof the prover found for the square root of 2, as Lean checked it, for looking at the proof card.
+    static let demoProof: LeanProof = {
+        var proof = LeanProof(
+            proved: true, statement: "(p q : ℤ) (hq : q ≠ 0) (hcop : p.gcd q = 1) : Real.sqrt 2 ≠ (p : ℝ) / (q : ℝ)",
+            steps: [
+                .init(title: "$p^2 = 2q^2$", tex: "Suppose $\\sqrt 2 = p/q$ with $q \\ne 0$. Squaring gives $2 = p^2/q^2$, so $p^2 = 2q^2$.", lemma: "step1"),
+                .init(title: "$p$ is even", tex: "$p^2 = 2q^2$ is even, and $2$ is prime, so $2$ divides $p$.", lemma: "step2"),
+                .init(title: "$q$ is even", tex: "Write $p = 2k$. Then $4k^2 = 2q^2$, so $q^2 = 2k^2$ is even, and as before $2$ divides $q$.", lemma: "step3"),
+                .init(title: "A contradiction", tex: "Then $2$ divides both $p$ and $q$, but $p/q$ was in lowest terms: $\\gcd(p, q) = 1$.", lemma: "step4"),
+            ],
+            lean: """
+            lemma step1 (p q : ℤ) (hq : q ≠ 0) (h : Real.sqrt 2 = (p : ℝ) / (q : ℝ)) :
+                p ^ 2 = 2 * q ^ 2 := by
+              have hqR : (q : ℝ) ≠ 0 := by exact_mod_cast hq
+              have hsqr : ((p : ℝ) / (q : ℝ)) ^ 2 = 2 := by
+                rw [← h]
+                exact Real.sq_sqrt (by norm_num)
+              have hsqr' : (p : ℝ) ^ 2 = 2 * (q : ℝ) ^ 2 := by
+                field_simp [hqR] at hsqr ⊢
+                nlinarith
+              exact_mod_cast hsqr'
+
+            lemma step2 (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : (2 : ℤ) ∣ p := by
+              have hdvd : (2 : ℤ) ∣ p ^ 2 := by
+                rw [h]
+                exact dvd_mul_right 2 (q ^ 2)
+              exact Prime.dvd_of_dvd_pow Int.prime_two hdvd
+
+            lemma step3 (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) (hp : (2 : ℤ) ∣ p) : (2 : ℤ) ∣ q := by
+              rcases hp with ⟨k, rfl⟩
+              have hq2 : q ^ 2 = 2 * k ^ 2 := by
+                nlinarith
+              have hdvd : (2 : ℤ) ∣ q ^ 2 := by
+                rw [hq2]
+                exact dvd_mul_right 2 (k ^ 2)
+              exact Prime.dvd_of_dvd_pow Int.prime_two hdvd
+
+            lemma step4 (p q : ℤ) (hcop : p.gcd q = 1) (hp : (2 : ℤ) ∣ p) (hq : (2 : ℤ) ∣ q) : False := by
+              have h2g : (2 : ℕ) ∣ p.gcd q := Int.dvd_gcd hp hq
+              rw [hcop] at h2g
+              norm_num at h2g
+
+            theorem main (p q : ℤ) (hq : q ≠ 0) (hcop : p.gcd q = 1) :
+                Real.sqrt 2 ≠ (p : ℝ) / (q : ℝ) := by
+              intro h
+              have hsquare : p ^ 2 = 2 * q ^ 2 := step1 p q hq h
+              have hp : (2 : ℤ) ∣ p := step2 p q hsquare
+              have hqeven : (2 : ℤ) ∣ q := step3 p q hsquare hp
+              exact step4 p q hcop hp hqeven
+            """,
+            summary: "By contradiction, using parity.", failedStep: nil, checks: 7)
+        proof.idea = "If $\\sqrt 2 = p/q$ in lowest terms, parity forces both $p$ and $q$ to be even, so it wasn't in lowest terms."
+        return proof
+    }()
 
     /// Writes a line of mock handwriting on the page, then places a formula with no position given (it should go under the
     /// line) and one aimed on top of the handwriting (it should be moved down, clear of it).
@@ -1664,6 +1830,7 @@ final class TutorSession: AudioSessionUser {
         case plot = "plot_graph"
         case leanCheck = "lean_check"
         case proveInLean = "prove_in_lean"
+        case answerProver = "answer_prover"
 
         var spoken: String {
             switch self {
@@ -1685,6 +1852,7 @@ final class TutorSession: AudioSessionUser {
             case .plot: "drew a graph"
             case .leanCheck: "checked it in Lean"
             case .proveInLean: "worked out a proof in Lean"
+            case .answerProver: "answered the prover"
             }
         }
     }
@@ -1823,11 +1991,14 @@ final class TutorSession: AudioSessionUser {
                      "claim": .object(["type": .string("STRING"), "description": .string("The claim in a few words or TeX, as the user would read it. It is shown with the result.")])],
                     required: ["code", "claim"]),
         ] : []) + (provesInLean ? [
-            declare(.proveInLean, "Hand a proof to a stronger model that works it out in Lean, step by step, checking every step until Lean accepts the whole proof. Takes a minute or a few. The app shows the checked proof in the panel by itself; you get back whether it was proved and a short summary.",
+            declare(.proveInLean, "Hand a proof to a stronger model that works it out in Lean, step by step, checking every step until Lean accepts the whole proof. Takes a minute or a few; the panel shows its progress. The app shows the checked proof in the panel by itself. You get back whether it was proved, or a question the prover needs the user to answer.",
                     ["claim": .object(["type": .string("STRING"), "description": .string("What to prove, complete and exact, with its hypotheses, as the user means it.")]),
                      "approach": .object(["type": .string("STRING"), "description": .string("The argument to follow, as agreed with the user, such as by contradiction using parity, or by induction on n.")]),
                      "context": .object(["type": .string("STRING"), "description": .string("Optional. Notation, conventions and what the user has written that the proof should use.")])],
                     required: ["claim", "approach"]),
+            declare(.answerProver, "Give the prover the user's answer to its question, so it carries on. Only after prove_in_lean or answer_prover came back with a question.",
+                    ["answer": .object(["type": .string("STRING"), "description": .string("The user's answer, in their words.")])],
+                    required: ["answer"]),
         ] : [])
     }
 
@@ -1851,10 +2022,13 @@ final class TutorSession: AudioSessionUser {
     For a proof, use prove_in_lean, never lean_check, and don't write, show or speak a proof yourself: a proof Lean hasn't \
     checked can be wrong. There is often more than one way to prove something, so first agree the approach: when more than \
     one would suit the user (by contradiction, by induction, by a known theorem), name them in a sentence and ask which \
-    they want, unless they already said or are working through one on the page. Then say you're working it out in Lean and \
-    call prove_in_lean straight away with the claim and the approach. The app shows the checked proof itself; when it \
-    comes back, say in a sentence or two what was proved. If it wasn't proved, say which step Lean couldn't confirm, and \
-    offer another approach.
+    they want, unless they already said or are working through one on the page. Then say you're handing it to the prover \
+    and call prove_in_lean straight away with the claim, exact and with its hypotheses, and the approach. While it works, \
+    the panel shows its progress. If it comes back with a question, ask the user that question in your own words, then \
+    call answer_prover with their answer; it may ask again. When it comes back proved, the panel already shows the proof as \
+    an outline: never read a proof aloud. Say its idea in one sentence and offer to go through it. If they want that, take \
+    one step at a time, in a sentence or two, and wait for them before the next. If it wasn't proved, say which step Lean \
+    couldn't confirm, and offer another approach.
     """
 
     /// Added while Think Harder is on.

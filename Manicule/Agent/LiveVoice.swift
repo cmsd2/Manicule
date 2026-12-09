@@ -404,3 +404,26 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
         }
     }
 }
+
+/// Microphone sound held while a live connection is set up, so speech that starts before the server is ready isn't lost.
+/// Keeps the latest `limit` bytes: about ten seconds of 16 kHz, 16-bit sound by default.
+struct HeldAudio {
+    private(set) var chunks: [Data] = []
+    private(set) var bytes = 0
+    var limit = 320_000
+
+    mutating func append(_ chunk: Data) {
+        chunks.append(chunk)
+        bytes += chunk.count
+        while bytes > limit, let first = chunks.first {
+            bytes -= first.count
+            chunks.removeFirst()
+        }
+    }
+
+    /// Everything held, oldest first, leaving nothing.
+    mutating func drain() -> [Data] {
+        defer { chunks = []; bytes = 0 }
+        return chunks
+    }
+}
