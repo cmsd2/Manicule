@@ -329,21 +329,52 @@ extension LeanClient {
     /// service's index answers in a fraction of a second; a deployment without one, or whose index is still building or
     /// failed, is asked through a Lean program that takes several seconds. `indexed` says which answered.
     func findNames(_ queries: [[String]], limit: Int = 25) async throws -> (hits: [[String]], indexed: Bool) {
-        if !queries.isEmpty, queries.count <= 10, queries.allSatisfy({ $0.allSatisfy { (1...64).contains($0.count) } }) {
+        let found = try await search(queries, statement: nil, limit: limit)
+        return (found.perQuery, found.indexed)
+    }
+
+    /// What a search found: lemmas for each list of name fragments, and, for a statement, one list ranked by name and
+    /// meaning together. Each entry is "name : statement".
+    struct SearchResult: Sendable, Equatable {
+        var perQuery: [[String]]
+        var matches: [Match] = []
+        /// The service's index answered, rather than a Lean program.
+        var indexed: Bool
+        /// Why the statement wasn't searched by meaning, when it wasn't.
+        var note: String?
+
+        struct Match: Sendable, Equatable {
+            var name: String
+            var statement: String
+            /// How close the statement is in meaning, 0 to 1; nil for a lemma found by name alone.
+            var score: Double?
+            var line: String { "\(name) : \(statement)" }
+        }
+    }
+
+    /// Searches Mathlib by name fragments, by a Lean statement of what the lemma says, or both. The statement needs the
+    /// service's semantic search, which a deployment has only when its owner set an OpenAI key; without it, names are
+    /// searched alone and `note` says so.
+    func search(_ queries: [[String]], statement: String?, limit: Int = 25) async throws -> SearchResult {
+        let statement = statement.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500)) }.flatMap { $0.isEmpty ? nil : $0 }
+        let indexable = queries.count <= 10 && queries.allSatisfy { $0.allSatisfy { (1...64).contains($0.count) } }
+        if indexable, !queries.isEmpty || statement != nil {
             do {
-                let result = try await call("lean_search", [
-                    "queries": .array(queries.map { .array($0.map(JSONValue.string)) }),
-                    "limit": .number(Double(min(max(limit, 1), 100))),
-                ])
-                if let lists = result["results"]?.arrayValue, lists.count == queries.count {
-                    return (lists.map { ($0.arrayValue ?? []).compactMap(\.stringValue) }, true)
-                }
+                return try await askIndex(queries, statement: statement, limit: limit)
             } catch LeanError.refused(let why) {
-                // AWS turned the request away; a Lean program would be turned away too.
                 throw LeanError.refused(why)
+            } catch LeanError.service(let why, state: .none) where statement != nil && why.localizedCaseInsensitiveContains("semantic") {
+                // No OpenAI key on this deployment: names alone, if there are any.
+                guard !queries.isEmpty else { throw LeanError.unavailable(why) }
+                var names = try await askIndex(queries, statement: nil, limit: limit)
+                names.note = String(localized: "Searching by statement isn't set up on this server, so only names were searched.")
+                return names
             } catch {
-                // No such tool on an older deployment, or the index is building or failed: Lean answers instead.
+                // No such tool on an older deployment, or the index is building or failed: Lean answers names.
             }
+        }
+        guard !queries.isEmpty else {
+            throw LeanError.unavailable(String(localized: "Searching by statement needs the server's search index, which isn't available now. Search by name fragments, or use exact? in the step."))
         }
         guard let program = LeanProver.searchProgram(queries: queries, limit: limit) else {
             throw LeanError.unavailable(String(localized: "Those names can't be searched for."))
@@ -352,7 +383,25 @@ extension LeanClient {
         guard result.ok else {
             throw LeanError.unavailable(result.messages.first(where: \.isError)?.text ?? String(localized: "The search failed."))
         }
-        return (LeanProver.searchHits(result, queries: queries.count), false)
+        return SearchResult(perQuery: LeanProver.searchHits(result, queries: queries.count), indexed: false,
+                            note: statement == nil ? nil : String(localized: "The search index isn't available now, so only names were searched."))
+    }
+
+    private func askIndex(_ queries: [[String]], statement: String?, limit: Int) async throws -> SearchResult {
+        var arguments: [String: JSONValue] = ["limit": .number(Double(min(max(limit, 1), 100)))]
+        if !queries.isEmpty { arguments["queries"] = .array(queries.map { .array($0.map(JSONValue.string)) }) }
+        if let statement { arguments["query"] = .string(statement) }
+        let result = try await call("lean_search", arguments)
+        let lists = result["results"]?.arrayValue ?? []
+        guard queries.isEmpty || lists.count == queries.count else {
+            throw LeanError.unavailable(String(localized: "The search index gave an unexpected answer."))
+        }
+        let matches = (result["matches"]?.arrayValue ?? []).compactMap { match -> SearchResult.Match? in
+            guard let name = match["name"]?.stringValue else { return nil }
+            return SearchResult.Match(name: name, statement: match["statement"]?.stringValue ?? "", score: match["score"]?.doubleValue)
+        }
+        return SearchResult(perQuery: lists.map { ($0.arrayValue ?? []).compactMap(\.stringValue) }, matches: matches, indexed: true,
+                            note: result["semantic_error"]?.stringValue.map { String(localized: "Searching by statement failed (\($0)), so only names were searched.") })
     }
 }
 

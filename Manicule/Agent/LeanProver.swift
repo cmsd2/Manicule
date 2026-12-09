@@ -29,7 +29,9 @@ struct LeanProof: Sendable, Hashable {
     let checks: Int
 
     /// The Lean for one step: the declaration named `lemma`, up to the next declaration.
-    func source(of lemma: String) -> String? {
+    func source(of lemma: String) -> String? { Self.source(of: lemma, in: lean) }
+
+    static func source(of lemma: String, in lean: String) -> String? {
         let lines = lean.components(separatedBy: "\n")
         let starts = #"^(?:@\[[^\]]*\]\s*)?(?:private\s+|protected\s+)?(?:theorem|lemma|example|def|instance|abbrev)\b"#
         guard let first = lines.firstIndex(where: {
@@ -108,6 +110,25 @@ actor LeanProver {
     /// The last file the prover checked, clean or not, for a final answer that isn't a proof.
     private var lastChecked: String?
     private var asking: String?
+    /// The question being asked, kept with the answer as part of what was agreed.
+    private var asked: String?
+    private var claim = ""
+    /// The approach the student agreed to, with any decisions they made along the way.
+    private var agreed = ""
+    /// Mathlib lemmas that do the claim's work, by name, with why: a file whose proofs use one doesn't count.
+    private var offLimits: [String: String] = [:]
+    /// Statements of main already searched for lemmas that restate them.
+    private var searchedMains: Set<String> = []
+    /// The agreed plan: the statement of each planned step and of main, as Lean states them, in order.
+    private var plan: [(name: String, statement: String)]?
+    private var planReviews = 0
+    private var planAttempts = 0
+
+    /// A lemma whose statement is at least this close in meaning to main's restates the claim. Measured on Mathlib:
+    /// restatements score 0.82 to 0.89, unrelated lemmas up to about 0.77.
+    static let restatementScore = 0.8
+    /// How many plans a reviewer reads before the next one stands as it is.
+    static let planReviewLimit = 3
 
     init(lean: LeanClient, key: String, model: String = LeanProver.model, base: URL = URL(string: "https://api.openai.com/v1")!,
          session: URLSession = .shared, budget: Budget = Budget(), progress: @escaping @Sendable (Progress) async -> Void = { _ in }) {
@@ -123,6 +144,8 @@ actor LeanProver {
     // MARK: Proving
 
     func start(claim: String, approach: String, context: String) async throws -> Outcome {
+        self.claim = claim
+        agreed = approach.isEmpty ? "the most natural one for a student" : approach
         let first = Self.firstRequest(model: model, effort: budget.planningEffort, claim: claim, approach: approach, context: context)
         return try await run(from: try await timed { try await self.respond(first) })
     }
@@ -131,6 +154,8 @@ actor LeanProver {
     func answer(_ text: String) async throws -> Outcome {
         guard let call = asking, let previous else { throw AIFailure(message: String(localized: "The prover isn't waiting for an answer.")) }
         asking = nil
+        if let asked { agreed += "\nThe prover asked: \(asked)\nThe student answered: \(text)" }
+        asked = nil
         let outputs = held + [Self.output(call, #"{"answer": \#(Self.quoted(text))}"#)]
         held = []
         let next = Self.nextRequest(model: model, effort: budget.planningEffort, previous: previous, outputs: outputs, finishing: false)
@@ -165,12 +190,112 @@ actor LeanProver {
             if let question {
                 held = outputs
                 asking = question.call
+                asked = question.text
                 return .question(question.text)
             }
             let next = Self.nextRequest(model: model, effort: budget.fixingEffort, previous: id, outputs: outputs, finishing: finishing || isSpent)
             reply = try await timed { try await self.respond(next) }
+            // A reply that neither plans nor answers leaves the first answer standing.
+            if Self.functionCalls(in: reply).isEmpty, let sendBack = try await askedForAPlan(reply),
+               !Self.functionCalls(in: sendBack).isEmpty || Self.finalAnswer(in: sendBack) != nil {
+                reply = sendBack
+            }
         }
         return .finished(try await accepted(Self.finalAnswer(in: reply)))
+    }
+
+    /// A proof reported with no agreed plan goes back once, to be put to the reviewer through set_plan.
+    private var askedForPlan = false
+    private func askedForAPlan(_ reply: JSONValue) async throws -> JSONValue? {
+        guard plan == nil, !askedForPlan, !isSpent, let id = reply["id"]?.stringValue,
+              Self.finalAnswer(in: reply)?["proved"]?.boolValue == true else { return nil }
+        askedForPlan = true
+        let text = "Before the proof counts, its plan has to be agreed. Call set_plan with your file as it stands; then reply again."
+        let next = Self.nextRequest(model: model, effort: budget.fixingEffort, previous: id,
+                                    outputs: [.object(["role": .string("user"), "content": .string(text)])], finishing: false)
+        return try await timed { try await self.respond(next) }
+    }
+
+    /// Checks a proposed plan in Lean, finds the Mathlib lemmas that restate its main, and has a reviewer read it against
+    /// the agreed approach. An accepted plan fixes the statements of its steps and of main.
+    private func proposePlan(_ code: String) async -> String {
+        let declared = Self.declarations(in: code)
+        guard let main = declared.first(where: { $0.name == "main" }) else {
+            return #"{"accepted": false, "problems": ["The plan has no theorem main."]}"#
+        }
+        let steps = declared.filter { $0.name.hasPrefix("step") }
+        if steps.isEmpty {
+            return #"{"accepted": false, "problems": ["Give the steps of the approach as lemmas step1, step2 and so on, each proved by sorry for now."]}"#
+        }
+        if LeanProof.source(of: "main", in: code)?.range(of: #"\bsorry\b"#, options: .regularExpression) != nil {
+            return #"{"accepted": false, "problems": ["Prove main from the steps now, with no sorry: that shows the steps are enough."]}"#
+        }
+        if let same = steps.first(where: { $0.statement == main.statement }) {
+            return Self.encoded(.object(["accepted": .bool(false), "problems": .array([.string("\(same.name) states the claim itself; a step should be one move of the argument.")])]))
+        }
+        planAttempts += 1
+        let restated = await restatements(of: code)
+        guard let check = try? await lean.check(Self.probed(code, banning: Array(offLimits.keys), mapping: true), attempts: 3) else {
+            return #"{"error": "Lean couldn't check the plan. Try once more."}"#
+        }
+        var problems = check.messages.filter(\.isError).prefix(5).map { ($0.line.map { "line \($0): " } ?? "") + String($0.text.prefix(600)) }
+        let graph = Self.localUses(in: check)
+        problems += steps.filter { !Self.reaches(graph, from: "main", to: $0.name) }.map { "main doesn't use \($0.name): prove main from the steps." }
+        problems += Self.offLimitUses(in: check).map { "\($0.declaration) uses \($0.lemma), which states the claim itself." }
+        var out: [String: JSONValue] = [:]
+        if !restated.isEmpty {
+            out["mathlib_has"] = .array(restated.map { .string(String($0.prefix(300))) })
+            out["mathlib_has_why"] = .string("Mathlib proves the claim outright in these; the student wants the argument, so don't use them.")
+        }
+        var reviewed = false
+        if problems.isEmpty, planReviews < Self.planReviewLimit {
+            planReviews += 1
+            problems = await reviewPlan(code, declared: declared)
+            reviewed = true
+        }
+        if !problems.isEmpty {
+            await TutorLog.write("Prover plan \(planAttempts) sent back by \(reviewed ? "the reviewer" : "Lean"): \(problems.joined(separator: " | "))")
+            // Lean's errors are the prover's to fix; the reviewer's problems change the argument, so the student sees them.
+            if reviewed { await progress(.note(String(localized: "Reworking the plan: \(problems[0])"))) }
+            out["accepted"] = .bool(false)
+            out["problems"] = .array(problems.map { .string($0) })
+            return Self.encoded(.object(out))
+        }
+        plan = steps + [main]
+        await TutorLog.write("Prover plan \(planAttempts) agreed: \((steps + [main]).map { "\($0.name) : \($0.statement)" }.joined(separator: " | "))")
+        out["accepted"] = .bool(true)
+        out["next"] = .string("Prove each step in place of its sorry, checking with lean_check. Keep the statements of the steps and of main as they are; add helper lemmas as you like.")
+        return Self.encoded(.object(out))
+    }
+
+    /// The reviewer's problems with a plan; none when it is the plan promised, or when no verdict comes back.
+    private func reviewPlan(_ code: String, declared: [(name: String, statement: String)]) async -> [String] {
+        let request = Self.planRequest(model: model, claim: claim, approach: agreed, declared: declared, main: LeanProof.source(of: "main", in: code) ?? "")
+        guard let reply = try? await respond(request), let verdict = Self.finalAnswer(in: reply) else {
+            await TutorLog.write("Prover plan: no verdict from the reviewer, so the plan stands.")
+            return []
+        }
+        if verdict["accepted"]?.boolValue == true { return [] }
+        return (verdict["problems"]?.arrayValue ?? []).compactMap(\.stringValue).filter { !$0.isEmpty }
+    }
+
+    /// Where a checked file departs from the agreed plan: a planned statement changed or gone, or a step main no longer uses.
+    private func departures(from code: String, _ check: LeanCheck) -> [String] {
+        guard let plan else { return [] }
+        let declared = Dictionary(Self.declarations(in: code).map { ($0.name, $0.statement) }, uniquingKeysWith: { first, _ in first })
+        var found: [String] = []
+        for planned in plan {
+            switch declared[planned.name] {
+            case nil: found.append("\(planned.name) is missing; the plan has \(planned.name) : \(planned.statement)")
+            case let statement? where statement != planned.statement:
+                found.append("\(planned.name)'s statement differs from the plan, which has \(planned.name) : \(planned.statement)")
+            default: break
+            }
+        }
+        let graph = Self.localUses(in: check)
+        found += plan.filter { $0.name != "main" && declared[$0.name] != nil && !Self.reaches(graph, from: "main", to: $0.name) }
+            .map { "main no longer uses \($0.name)" }
+        return found
     }
 
     static func seconds(_ duration: Duration) -> String {
@@ -212,13 +337,31 @@ actor LeanProver {
             await progress(.checking(number))
             let clock = ContinuousClock(), started = clock.now
             let result: String = await timed {
-                guard let check = try? await self.lean.check(code, attempts: 3) else {
+                let probe = Self.probed(code, banning: Array(self.offLimits.keys), mapping: self.plan != nil)
+                guard let check = try? await self.lean.check(probe, attempts: 3) else {
                     return #"{"error": "Lean couldn't run that check. Try once more; if it fails again, reply with the JSON object."}"#
                 }
-                self.remember(code, clean: check.isClean)
-                return Self.feedback(check, suggestions: await self.lean.suggestions(for: check))
+                let uses = Self.offLimitUses(in: check).map { "\($0.declaration) uses \($0.lemma), in which Mathlib proves the claim outright." }
+                let departures = self.departures(from: code, check)
+                self.remember(code, clean: check.isClean && uses.isEmpty && departures.isEmpty)
+                var notes: [String: JSONValue] = [:]
+                if !departures.isEmpty {
+                    notes["plan"] = .array(departures.map { .string($0) })
+                    notes["plan_why"] = .string("Keep the agreed statements. If a step is false or can't be proved, ask the student with ask_user, and once they agree, call set_plan with the new plan.")
+                } else if self.plan == nil {
+                    notes["plan"] = .string("No plan agreed yet: call set_plan with the skeleton.")
+                }
+                return Self.feedback(check, suggestions: await self.lean.suggestions(for: check), notAllowed: uses, extra: notes)
             }
             await TutorLog.write("Prover check \(number): \(Self.seconds(clock.now - started)) s in Lean, with any name search.")
+            return result
+        case "set_plan":
+            guard let code = call.arguments["code"]?.stringValue else { return #"{"error": "set_plan takes {\"code\": \"<Lean>\"}."}"# }
+            checks += 1
+            await progress(.checking(checks))
+            let clock = ContinuousClock(), started = clock.now
+            let result = await timed { await self.proposePlan(code) }
+            await TutorLog.write("Prover plan check: \(Self.seconds(clock.now - started)) s, with Lean and the review.")
             return result
         case "search_mathlib":
             // Answered with the round's other searches, in searchTogether.
@@ -239,27 +382,63 @@ actor LeanProver {
     private func searchTogether(_ calls: [Call]) async -> [String: String] {
         guard !calls.isEmpty else { return [:] }
         var results: [String: String] = [:]
-        var asked: [(call: Call, fragments: [String])] = []
+        var byName: [(call: Call, fragments: [String])] = []
+        var byStatement: [(call: Call, fragments: [String]?, statement: String)] = []
         for call in calls {
-            let fragments = (call.arguments["fragments"]?.arrayValue ?? []).compactMap(\.stringValue)
-            if let cleaned = Self.cleaned(fragments) {
-                asked.append((call, cleaned))
-            } else {
+            let given = call.arguments["fragments"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let fragments = given.isEmpty ? nil : Self.cleaned(given)
+            let statement = call.arguments["statement"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !given.isEmpty, fragments == nil {
                 results[call.id] = #"{"error": "Give one to four name fragments of letters, digits, dots and underscores, such as [\"even\", \"pow\"]."}"#
+            } else if !statement.isEmpty {
+                byStatement.append((call, fragments, statement))
+            } else if let fragments {
+                byName.append((call, fragments))
+            } else {
+                results[call.id] = #"{"error": "Give a statement, name fragments, or both."}"#
             }
         }
-        guard !asked.isEmpty else { return results }
-        await progress(.searching(asked.map { $0.fragments.joined(separator: " ") }.joined(separator: "; ")))
+        guard !byName.isEmpty || !byStatement.isEmpty else { return results }
+        let described = byName.map { $0.fragments.joined(separator: " ") } + byStatement.map { String($0.statement.prefix(40)) }
+        await progress(.searching(described.joined(separator: "; ")))
         let clock = ContinuousClock(), started = clock.now
-        do {
-            let found = try await timed { try await self.lean.findNames(asked.map(\.fragments)) }
-            await TutorLog.write("Prover search: \(asked.count) quer\(asked.count == 1 ? "y" : "ies") in \(Self.seconds(clock.now - started)) s, \(found.indexed ? "from the index" : "through Lean").")
-            for (index, entry) in asked.enumerated() {
-                results[entry.call.id] = Self.searchResults(found.hits.indices.contains(index) ? found.hits[index] : [])
+        let lean = self.lean
+        // Names alone share one request, as they share one pass over Mathlib; each statement is its own request.
+        async let names: (hits: [[String]], indexed: Bool)? = byName.isEmpty ? nil : try? await lean.findNames(byName.map(\.fragments))
+        let statements = await withTaskGroup(of: (Int, Result<LeanClient.SearchResult, Error>).self) { group in
+            for (index, entry) in byStatement.enumerated() {
+                group.addTask {
+                    do { return (index, .success(try await lean.search(entry.fragments.map { [$0] } ?? [], statement: entry.statement))) }
+                    catch { return (index, .failure(error)) }
+                }
             }
-        } catch {
-            for entry in asked {
-                results[entry.call.id] = Self.encoded(.object(["error": .string("The search couldn't run (\(error.localizedDescription)). Try again, or use exact? in the step.")]))
+            var found: [Int: Result<LeanClient.SearchResult, Error>] = [:]
+            for await (index, result) in group { found[index] = result }
+            return found
+        }
+        let named = await names
+        working += clock.now - started
+        await TutorLog.write("Prover search: \(byName.count) by name\(named.map { $0.indexed ? " from the index" : " through Lean" } ?? ""), \(byStatement.count) by statement, in \(Self.seconds(clock.now - started)) s.")
+        for (index, entry) in byName.enumerated() {
+            if let named, named.hits.indices.contains(index) {
+                await TutorLog.write("Prover searched \(entry.fragments.joined(separator: " ")): \(Self.names(named.hits[index]))")
+            }
+            if let named {
+                results[entry.call.id] = Self.searchResults(named.hits.indices.contains(index) ? named.hits[index] : [])
+            } else {
+                results[entry.call.id] = #"{"error": "The search couldn't run. Try again, or use exact? in the step."}"#
+            }
+        }
+        for (index, entry) in byStatement.enumerated() {
+            switch statements[index] {
+            case .success(let found):
+                await TutorLog.write("Prover searched \"\(entry.statement)\"\(entry.fragments.map { " with " + $0.joined(separator: " ") } ?? ""): \(Self.names(found.matches.isEmpty ? (found.perQuery.first ?? []) : found.matches.map(\.line)))")
+                let list = found.matches.isEmpty ? (found.perQuery.first ?? []) : found.matches.map(\.line)
+                results[entry.call.id] = Self.searchResults(list, note: found.note)
+            case .failure(let error):
+                results[entry.call.id] = Self.encoded(.object(["error": .string("The search couldn't run (\(error.localizedDescription)). Try name fragments, or exact? in the step.")]))
+            case nil:
+                results[entry.call.id] = #"{"error": "The search couldn't run. Try again."}"#
             }
         }
         return results
@@ -268,6 +447,20 @@ actor LeanProver {
     private func remember(_ code: String, clean: Bool) {
         lastChecked = code
         if clean { lastClean = code }
+    }
+
+    /// The first time a file states main a new way, Mathlib is searched by that statement; lemmas that restate it go off
+    /// limits. Returns the newly banned ones, as "name : statement", for the prover to be told.
+    private func restatements(of code: String) async -> [String] {
+        guard let main = Self.mainStatement(in: code), !searchedMains.contains(main) else { return [] }
+        searchedMains.insert(main)
+        guard let found = try? await lean.search([], statement: Self.conclusion(of: main), limit: 5) else { return [] }
+        let restating = found.matches.filter { ($0.score ?? 0) >= Self.restatementScore && offLimits[$0.name] == nil && Self.isLeanName($0.name) }
+        for match in restating { offLimits[match.name] = "it states the claim itself" }
+        if !restating.isEmpty {
+            await TutorLog.write("Prover: off limits, as restatements of main: \(restating.map { "\($0.name) (\(String(format: "%.2f", $0.score ?? 0)))" }.joined(separator: ", "))")
+        }
+        return restating.map(\.line)
     }
 
     /// Runs `work`, counting its time against the budget.
@@ -282,7 +475,8 @@ actor LeanProver {
         guard let answer else { throw AIFailure(message: String(localized: "The prover gave no answer.")) }
         // The answer refers to the last clean file rather than repeating it; an answer that does write one out is kept.
         let written = answer["lean"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
-        let code = written ?? (answer["proved"]?.boolValue == true ? lastClean : lastChecked) ?? ""
+        // A proof the reviewer sent back has no clean file; the last one checked is checked again, and the probe decides.
+        let code = written ?? (answer["proved"]?.boolValue == true ? lastClean ?? lastChecked : lastChecked) ?? ""
         let steps = (answer["steps"]?.arrayValue ?? []).compactMap { step -> LeanProof.Step? in
             guard let tex = step["tex"]?.stringValue, !tex.isEmpty else { return nil }
             let title = step["title"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? Self.firstSentence(of: tex)
@@ -293,8 +487,14 @@ actor LeanProver {
         if answer["proved"]?.boolValue == true {
             if let problem = Self.problem(in: code) {
                 failed = problem
-            } else if let check = try? await lean.check(code, attempts: 3), check.isClean {
-                proved = true
+            } else if let check = try? await lean.check(Self.probed(code, banning: Array(offLimits.keys), mapping: plan != nil), attempts: 3), check.isClean {
+                if let use = Self.offLimitUses(in: check).first {
+                    failed = String(localized: "The proof leans on \(use.lemma), in which Mathlib proves the claim outright.")
+                } else if let departure = departures(from: code, check).first {
+                    failed = String(localized: "The proof doesn't follow the agreed plan: \(departure).")
+                } else {
+                    proved = true
+                }
             } else {
                 failed = String(localized: "Lean didn't accept the final proof when the app checked it again.")
             }
@@ -341,18 +541,31 @@ actor LeanProver {
 
     Tools: lean_check compiles a whole Lean file (imports are fixed to Mathlib.Tactic and \
     Mathlib.Analysis.SpecialFunctions.Integrals.Basic: write no import or module lines; nothing carries over between \
-    checks, so send the whole file every time). search_mathlib lists Mathlib theorems whose names contain all the \
-    fragments you give, with their statements: use it instead of guessing a lemma's name. Inside a step, exact?, apply? \
+    checks, so send the whole file every time). search_mathlib finds Mathlib lemmas by what they say, written as a Lean \
+    statement of the lemma you need, by fragments of their names, or both: use it instead of guessing a lemma's name. \
+    When you don't know a name, write the statement you want; it finds it far better than an English description. \
+    Searches are cheap but each turn costs time: when you need several lemmas, send all the searches in the same turn, \
+    as separate calls, and they are answered together. Inside a step, exact?, apply? \
     and rw? also find lemmas, and Lean's "Try this" message gives the name. show_progress puts a short line in front of \
     the student: say your plan once you have one, and then what changed at each milestone (a step that went through, a \
     step you are rethinking), not every check. ask_user asks the student a question and waits: use it only when you need \
     a decision only they can make, such as which of two approaches, or when the approach they chose can't work; never to \
     ask permission to carry on.
 
-    Follow the approach you are given. Write one lemma per step of the informal argument, named step1, step2 and so on, \
-    each with the hypotheses it needs; then theorem main, stating the claim, proved from the steps. Don't prove main, or a \
-    step, by a Mathlib theorem that is the claim itself: the point is the argument. Inside a step, Mathlib lemmas and \
-    automation are welcome. Don't use sorry, admit, axiom or native_decide.
+    Plan first. Turn the agreed approach into a skeleton and call set_plan with it before proving anything: one lemma \
+    per step of the argument, named step1, step2 and so on, each stated with the hypotheses it needs and proved by \
+    sorry, then theorem main, stating the claim, proved from the steps. Each step is one move a student would make on \
+    paper, such as "$p$ is even"; none should state the claim or something that settles it. Lean checks that main \
+    follows from the steps, and a reviewer reads the plan against the approach; fix what it says and call set_plan \
+    again. Once the plan is accepted its statements are fixed: replace each sorry with a proof, adding helper lemmas as \
+    you like. Inside a step, Mathlib lemmas and automation for routine facts are welcome. Mathlib may already prove the \
+    claim outright; set_plan lists such lemmas under mathlib_has, and the student wants the argument instead, so don't \
+    search for the claim itself or use them. Don't use sorry, admit, axiom or native_decide in the finished proof.
+
+    When a step won't check after a few tries, find out whether it is false before trying harder: check small cases \
+    with decide or norm_num, or try to prove its negation. If it is false, or you are still stuck, don't change the plan \
+    on your own: ask the student with ask_user, saying in a sentence what goes wrong (the counterexample, or the step \
+    that won't go through) and the plan you would try instead. Once they agree, call set_plan with the new plan.
 
     When the whole file checks with no errors and no sorry, or your time is up, reply with only a JSON object and no tool \
     call: {"proved": true or false, "statement": "the Lean statement of main", "idea": "...", "steps": [{"lemma": "step2", \
@@ -393,10 +606,14 @@ actor LeanProver {
     static let tools: [JSONValue] = [
         function("lean_check", "Compile a whole Lean 4 file against Mathlib. Returns ok, Lean's errors with their lines, the goals left at each sorry, and Lean's \"Try this\" suggestions.",
                  ["code": .object(["type": .string("string"), "description": .string("The whole Lean file, with no import lines.")])], required: ["code"]),
-        function("search_mathlib", "List up to 25 Mathlib theorems and definitions whose full names contain every fragment, ignoring case, shortest names first, with their statements. Fast: search as often as you need.",
-                 ["fragments": .object(["type": .string("array"), "items": .object(["type": .string("string")]),
-                                        "description": .string("One to four fragments of a name, such as [\"int\", \"even\", \"pow\"] or [\"dvd_of_dvd_pow\"].")])],
-                 required: ["fragments"]),
+        function("set_plan", "Propose the plan, before proving anything: a Lean file with one lemma per step of the agreed approach, named step1, step2 and so on, each stated with its hypotheses and proved by sorry, and theorem main, stating the claim, proved from the steps with no sorry. Lean checks it and a reviewer reads it against the approach. Once accepted, the statements of the steps and of main are fixed. Returns accepted, or the problems to fix.",
+                 ["code": .object(["type": .string("string"), "description": .string("The skeleton, with no import lines.")])], required: ["code"]),
+        function("search_mathlib", "Find Mathlib lemmas. Give the Lean statement of the lemma you need, name fragments, or both: a statement finds lemmas by what they say, fragments by their names, and both together rank best. Returns up to 25, best first, each as \"name : statement\". Fast, and every search in a turn is answered together: send all the searches you need at once.",
+                 ["fragments": .object(["type": .array([.string("array"), .string("null")]), "items": .object(["type": .string("string")]),
+                                        "description": .string("One to four fragments of a name, such as [\"int\", \"even\", \"pow\"] or [\"dvd_of_dvd_pow\"], or null.")]),
+                  "statement": .object(["type": .array([.string("string"), .string("null")]),
+                                        "description": .string("What the lemma says, as a Lean statement, such as \"∀ (x y : ℝ), Real.exp (x + y) = Real.exp x * Real.exp y\", or null.")])],
+                 required: ["fragments", "statement"]),
         function("show_progress", "Show the student one short line about where the proof stands.",
                  ["text": .object(["type": .string("string"), "description": .string("One sentence, in words, with maths between dollar signs.")])], required: ["text"]),
         function("ask_user", "Ask the student a question and wait for the answer. Only for a decision that is theirs to make.",
@@ -466,7 +683,7 @@ actor LeanProver {
     }
 
     /// What the prover learns from one check: enough of every error to fix it, the open goals, and Lean's suggestions.
-    static func feedback(_ check: LeanCheck, suggestions: [String] = []) -> String {
+    static func feedback(_ check: LeanCheck, suggestions: [String] = [], notAllowed: [String] = [], extra: [String: JSONValue] = [:]) -> String {
         func located(_ line: Int?, _ text: String, limit: Int) -> JSONValue {
             .string((line.map { "line \($0): " } ?? "") + String(text.prefix(limit)))
         }
@@ -480,6 +697,12 @@ actor LeanProver {
         if !hints.isEmpty { out["suggestions"] = .array(Array(hints)) }
         if check.timedOut { out["timed_out"] = .bool(true) }
         if !suggestions.isEmpty { out["did_you_mean"] = .array(suggestions.map { .string($0) }) }
+        if !notAllowed.isEmpty {
+            out["clean"] = .bool(false)
+            out["not_allowed"] = .array(notAllowed.map { .string($0) })
+        }
+        out.merge(extra) { _, new in new }
+        if extra["plan"]?.arrayValue != nil { out["clean"] = .bool(false) }
         return encoded(.object(out))
     }
 
@@ -541,11 +764,11 @@ actor LeanProver {
     }
 
     /// The result one search_mathlib call reads.
-    static func searchResults(_ found: [String]) -> String {
-        if found.isEmpty {
-            return #"{"results": [], "hint": "No names match. Try fewer or shorter fragments, or exact? in the step."}"#
-        }
-        return encoded(.object(["results": .array(found.map { .string(String($0.prefix(400))) })]))
+    static func searchResults(_ found: [String], note: String? = nil) -> String {
+        var out: [String: JSONValue] = ["results": .array(found.map { .string(String($0.prefix(400))) })]
+        if found.isEmpty { out["hint"] = .string("Nothing matches. Try fewer or shorter fragments, a statement of what the lemma says, or exact? in the step.") }
+        if let note { out["note"] = .string(note) }
+        return encoded(.object(out))
     }
 
     // MARK: What counts as a proof
@@ -559,6 +782,161 @@ actor LeanProver {
         }
         if mainStatement(in: lean) == nil { return String(localized: "The Lean has no theorem main.") }
         return nil
+    }
+
+    static func isLeanName(_ name: String) -> Bool {
+        name.range(of: #"^[A-Za-z_][A-Za-z0-9_'!?]*(\.[A-Za-z_][A-Za-z0-9_'!?]*)*$"#, options: .regularExpression) != nil
+    }
+
+    /// Main's statement in the form Mathlib's statements are indexed in: "(n : ℕ) (h : 0 < n) : P n" becomes
+    /// "∀ (n : ℕ) (h : 0 < n), P n". A statement with no binders before its colon is kept as it is.
+    static func conclusion(of statement: String) -> String {
+        let closing: [Character: Character] = ["(": ")", "{": "}", "[": "]", "⦃": "⦄"]
+        var rest = Substring(statement)
+        var binders: [Substring] = []
+        while let open = rest.first, let close = closing[open] {
+            var depth = 0
+            guard let end = rest.indices.first(where: { index in
+                if rest[index] == open { depth += 1 } else if rest[index] == close { depth -= 1 }
+                return depth == 0
+            }) else { return statement }
+            binders.append(rest[...end])
+            rest = rest[rest.index(after: end)...].drop(while: \.isWhitespace)
+        }
+        guard !binders.isEmpty, rest.hasPrefix(":"), !rest.hasPrefix(":=") else { return statement }
+        return "∀ " + binders.joined(separator: " ") + ", " + rest.dropFirst().trimmingCharacters(in: .whitespaces)
+    }
+
+    /// The file with a Lean program after it that reads the proof terms of the file's own declarations, so what simp and
+    /// other tactics use counts too. It prints every off-limits lemma they use and, when `mapping`, which of the file's
+    /// declarations each uses. With nothing to ask, the file is sent as it is.
+    static func probed(_ code: String, banning names: [String], mapping: Bool = false) -> String {
+        let names = names.filter(isLeanName).sorted()
+        guard !names.isEmpty || mapping else { return code }
+        return code + """
+
+
+        open Lean in
+        #eval show CoreM Unit from do
+          let banned : List Name := [\(names.map { "`" + $0 }.joined(separator: ", "))]
+          let mine := (← getEnv).constants.map₂.toList
+          for (n, c) in mine do
+            let used := c.getUsedConstantsAsSet
+            for b in banned do
+              if used.contains b then IO.println s!"manicule-uses {n} {b}"
+            if \(mapping) then
+              for (m, _) in mine do
+                if used.contains m then IO.println s!"manicule-edge {n} {m}"
+        """
+    }
+
+    /// "_private.0.step2._proof_1" is step2.
+    static func baseName(_ name: String) -> String {
+        var components = name.split(separator: ".").map(String.init)
+        if components.first == "_private", let number = components.firstIndex(where: { Int($0) != nil }) {
+            components = Array(components[(number + 1)...])
+        }
+        let base = components.prefix { !$0.hasPrefix("_") }.joined(separator: ".")
+        return base.isEmpty ? name : base
+    }
+
+    private static func probeLines(_ check: LeanCheck, _ tag: String) -> [[String]] {
+        check.messages.filter { $0.severity == "info" }
+            .flatMap { $0.text.components(separatedBy: "\n") }
+            .filter { $0.hasPrefix(tag + " ") }
+            .map { $0.split(separator: " ").map(String.init) }
+            .filter { $0.count == 3 }
+    }
+
+    /// Which of the file's declarations each of its declarations uses, from the probe.
+    static func localUses(in check: LeanCheck) -> [String: Set<String>] {
+        var graph: [String: Set<String>] = [:]
+        for parts in probeLines(check, "manicule-edge") {
+            let from = baseName(parts[1]), to = baseName(parts[2])
+            if from != to { graph[from, default: []].insert(to) }
+        }
+        return graph
+    }
+
+    static func reaches(_ graph: [String: Set<String>], from start: String, to target: String) -> Bool {
+        var seen: Set<String> = [start], queue = [start]
+        while let next = queue.popLast() {
+            for used in graph[next] ?? [] where !seen.contains(used) {
+                if used == target { return true }
+                seen.insert(used)
+                queue.append(used)
+            }
+        }
+        return false
+    }
+
+    /// The file's lemmas and theorems with their statements, in order, whitespace collapsed.
+    static func declarations(in lean: String) -> [(name: String, statement: String)] {
+        let pattern = #"(?m)^(?:@\[[^\]]*\]\s*)?(?:private\s+|protected\s+)?(?:theorem|lemma)\s+([^\s(:{\[⦃]+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let text = lean as NSString
+        return regex.matches(in: lean, range: NSRange(location: 0, length: text.length)).compactMap { match in
+            let name = text.substring(with: match.range(at: 1))
+            let rest = text.substring(from: match.range.location + match.range.length)
+            guard let end = rest.range(of: ":=") else { return nil }
+            var statement = rest[..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            if statement.hasPrefix(":") { statement = String(statement.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) }
+            return (name, statement.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression))
+        }
+    }
+
+    /// The off-limits lemmas the probe found, with the declaration that uses each, as the student's file names it.
+    static func offLimitUses(in check: LeanCheck) -> [(declaration: String, lemma: String)] {
+        var found: [(declaration: String, lemma: String)] = []
+        for parts in probeLines(check, "manicule-uses") {
+            let use = (declaration: baseName(parts[1]), lemma: parts[2])
+            if !found.contains(where: { $0 == use }) { found.append(use) }
+        }
+        return found
+    }
+
+    /// The names in a list of search results, the first few, for the log.
+    static func names(_ found: [String]) -> String {
+        let names = found.prefix(4).map { String($0.split(separator: " ").first ?? "") }
+        return names.isEmpty ? "nothing" : names.joined(separator: ", ")
+    }
+
+    static let planBrief = """
+    You check the plan for a Lean 4 proof written for a student, before the work starts. The plan is a skeleton: lemmas \
+    step1, step2 and so on with their statements, whose proofs come later, and theorem main proved from them. Lean has \
+    checked that main follows from the steps. Reply with only a JSON object: {"accepted": true or false, "problems": ["..."]}.
+
+    Accept when the steps carry out the agreed approach and main gets the claim from them as the approach says. Reject, \
+    with one sentence per problem that names the step and says what to change, when:
+    - a step states the claim, a generalisation of it, or a reformulation that leaves only a routine check, so the \
+    argument would hide inside that step;
+    - the steps follow a different approach from the agreed one, or leave out a move the approach needs;
+    - a step is false as stated;
+    - main's proof gets the claim some other way than from the steps, such as quoting Mathlib.
+
+    Don't reject because Mathlib already has the result, because a step is easy or hard, or for style.
+    """
+
+    static func planRequest(model: String, claim: String, approach: String, declared: [(name: String, statement: String)], main: String) -> JSONValue {
+        let asked = """
+        Claim: \(claim)
+
+        Agreed approach: \(approach)
+
+        The steps:
+        \(declared.filter { $0.name != "main" }.map { "\($0.name) : \($0.statement)" }.joined(separator: "\n"))
+
+        main, with its proof:
+        ```lean
+        \(main)
+        ```
+        """
+        return .object([
+            "model": .string(model),
+            "instructions": .string(planBrief),
+            "input": .array([.object(["role": .string("user"), "content": .string(asked)])]),
+            "reasoning": .object(["effort": .string("low")]),
+        ])
     }
 
     /// The statement of `theorem main`, from its name to `:=`.

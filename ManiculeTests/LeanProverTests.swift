@@ -120,7 +120,7 @@ final class LeanProverTests: XCTestCase {
         let body = LeanProver.firstRequest(model: "m", effort: "medium", claim: "√2 is irrational", approach: "contradiction", context: "")
         XCTAssertEqual(body["model"]?.stringValue, "m")
         XCTAssertEqual(body["tools"]?.arrayValue?.compactMap { $0["name"]?.stringValue },
-                       ["lean_check", "search_mathlib", "show_progress", "ask_user"])
+                       ["lean_check", "set_plan", "search_mathlib", "show_progress", "ask_user"])
         let asked = body["input"]?.arrayValue?.first?["content"]?.stringValue ?? ""
         XCTAssertTrue(asked.contains("√2 is irrational") && asked.contains("contradiction"), asked)
         XCTAssertNil(body["previous_response_id"])
@@ -354,10 +354,11 @@ final class LeanProverTests: XCTestCase {
         XCTAssertEqual(proof.checks, 1)
         XCTAssertEqual(ProverStubProtocol.leanCodes, ["first try", Self.goodLean], "the prover's check, then the app's own")
         XCTAssertEqual(proof.statement, "(p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even (p ^ 2)")
-        XCTAssertEqual(ProverStubProtocol.proverBodies.last?["previous_response_id"]?.stringValue, "c1-reply")
+        XCTAssertEqual(ProverStubProtocol.proverBodies[1]["previous_response_id"]?.stringValue, "c1-reply")
         XCTAssertEqual(ProverStubProtocol.proverBodies.first?["reasoning"]?["effort"]?.stringValue, "medium", "plans with more thought")
-        XCTAssertEqual(ProverStubProtocol.proverBodies.last?["reasoning"]?["effort"]?.stringValue, "low", "fixes with less")
-        let output = ProverStubProtocol.proverBodies.last?["input"]?.arrayValue?.first
+        XCTAssertEqual(ProverStubProtocol.proverBodies[1]["reasoning"]?["effort"]?.stringValue, "low", "fixes with less")
+        XCTAssertEqual(ProverStubProtocol.proverBodies.last?["input"]?.arrayValue?.first?["content"]?.stringValue?.contains("set_plan"), true, "then asked for a plan")
+        let output = ProverStubProtocol.proverBodies[1]["input"]?.arrayValue?.first
         XCTAssertEqual(output?["call_id"]?.stringValue, "c1")
         XCTAssertEqual(proof.idea, "Parity forces both to be even.")
         XCTAssertEqual(proof.steps.first?.formal, "$\\forall p, q \\in \\mathbb{Z},\\ p^2 = 2q^2 \\implies 2 \\mid p^2$")
@@ -492,6 +493,215 @@ final class LeanProverTests: XCTestCase {
         budget.serviceTier = nil
         _ = try await prover(budget: budget).start(claim: "c", approach: "a", context: "")
         XCTAssertNil(ProverStubProtocol.proverBodies.first?["service_tier"])
+    }
+
+    private static func search(_ id: String, fragments: [String]?, statement: String?) -> String {
+        call(id, .object(["fragments": fragments.map { .array($0.map(JSONValue.string)) } ?? .null,
+                          "statement": statement.map(JSONValue.string) ?? .null]), name: "search_mathlib")
+    }
+
+    private func searchOutput() throws -> JSONValue {
+        try JSONValue.parse(Data((ProverStubProtocol.proverBodies.last?["input"]?.arrayValue?.first?["output"]?.stringValue ?? "{}").utf8))
+    }
+
+    func testAStatementIsSearchedByMeaning() async throws {
+        reset([Self.search("s1", fragments: nil, statement: "∀ (x y : ℝ), Real.exp (x + y) = Real.exp x * Real.exp y"),
+               Self.answer(proved: false, lean: "")])
+        ProverStubProtocol.search = { _ in
+            #"{"matches":[{"name":"Real.exp_add","statement":"∀ (x y : ℝ), Real.exp (x + y) = Real.exp x * Real.exp y","found_by":["semantic"],"score":0.923}]}"#
+        }
+        _ = try await prover().start(claim: "c", approach: "a", context: "")
+        let sent = try XCTUnwrap(ProverStubProtocol.searches.first)
+        XCTAssertEqual(sent["query"]?.stringValue, "∀ (x y : ℝ), Real.exp (x + y) = Real.exp x * Real.exp y")
+        XCTAssertNil(sent["queries"], "no fragments given")
+        XCTAssertEqual(try searchOutput()["results"]?.arrayValue?.first?.stringValue?.hasPrefix("Real.exp_add : ∀ (x y : ℝ)"), true)
+        XCTAssertTrue(ProverStubProtocol.leanCodes.isEmpty)
+    }
+
+    func testWithoutAKeyNamesAreSearchedAlone() async throws {
+        reset([Self.search("s1", fragments: ["exp", "add"], statement: "Real.exp (x + y) = Real.exp x * Real.exp y"),
+               Self.answer(proved: false, lean: "")])
+        ProverStubProtocol.search = { arguments in
+            arguments["query"] != nil
+                ? #"{"error":"Semantic search isn't configured for this deployment (its owner hasn't set openaiKeyParameter); search by name fragments with queries"}"#
+                : #"{"results":[["Real.exp_add : ∀ (x y : ℝ), Real.exp (x + y) = Real.exp x * Real.exp y"]]}"#
+        }
+        _ = try await prover().start(claim: "c", approach: "a", context: "")
+        XCTAssertEqual(ProverStubProtocol.searches.count, 2, "with the statement, then names alone")
+        let output = try searchOutput()
+        XCTAssertEqual(output["results"]?.arrayValue?.first?.stringValue?.hasPrefix("Real.exp_add"), true)
+        XCTAssertNotNil(output["note"], "the prover is told only names were searched")
+    }
+
+    func testAStatementAloneNeedsTheIndex() async throws {
+        reset([Self.search("s1", fragments: nil, statement: "Real.exp (x + y) = Real.exp x * Real.exp y"),
+               Self.answer(proved: false, lean: "")])
+        _ = try await prover().start(claim: "c", approach: "a", context: "")
+        XCTAssertTrue(ProverStubProtocol.leanCodes.isEmpty, "Lean can't search by meaning")
+        XCTAssertNotNil(try searchOutput()["error"])
+    }
+
+    // MARK: Shortcuts and review
+
+    private static func verdict(_ json: String) -> String {
+        let message = try! JSONValue.object(["type": .string("message"), "content": .array([
+            .object(["type": .string("output_text"), "text": .string(json)]),
+        ])]).serialized(pretty: false)
+        return #"{"id":"review","output":[\#(String(decoding: message, as: UTF8.self))]}"#
+    }
+
+    private static let skeleton = """
+    lemma step1 (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even p := sorry
+    lemma step2 (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even q := sorry
+    theorem main (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even p ∧ Even q := ⟨step1 p q h, step2 p q h⟩
+    """
+    private static let filledIn = skeleton.replacingOccurrences(of: "sorry", with: "by exact parity")
+    private static let departing = filledIn.replacingOccurrences(of: "lemma step1 (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even p", with: "lemma step1 (p : ℤ) : Even p")
+    private static let usingTheClaim = filledIn.replacingOccurrences(of: "lemma step1 (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even p := by exact parity",
+                                                                     with: "lemma step1 (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even p := by simpa using irrational_sqrt_two")
+
+    /// Lean as the service answers it, with the probe's lines: banned lemmas the file uses, and the steps main's proof names.
+    private static func probing(_ code: String) -> String {
+        var lines: [String] = []
+        if let start = code.range(of: "\n\nopen Lean in\n#eval") {
+            let file = String(code[..<start.lowerBound]), program = String(code[start.lowerBound...])
+            for name in ["irrational_sqrt_two", "irrational_sqrt_natCast_iff"] where program.contains("`" + name) && file.contains(name) {
+                lines.append("manicule-uses _private.0.step1._proof_1 \(name)")
+            }
+            if program.contains("if true then"), let main = LeanProof.source(of: "main", in: file) {
+                for step in ["step1", "step2", "step3"] where main.contains(step) {
+                    lines.append("manicule-edge _private.0.main _private.0.\(step)")
+                }
+            }
+        }
+        let messages: [JSONValue] = lines.isEmpty ? [] : [.object(["severity": .string("info"), "line": .number(9), "text": .string(lines.joined(separator: "\n"))])]
+        return String(decoding: try! JSONValue.object(["ok": .bool(true), "messages": .array(messages), "sorries": .array([]), "elapsed_s": .number(0.1)]).serialized(pretty: false), as: UTF8.self)
+    }
+
+    private static func plan(_ id: String, _ code: String) -> String { call(id, .object(["code": .string(code)]), name: "set_plan") }
+    private static let agreed = verdict(#"{"accepted": true, "problems": []}"#)
+
+    private func output(_ body: Int) throws -> JSONValue {
+        try JSONValue.parse(Data((ProverStubProtocol.proverBodies[body]["input"]?.arrayValue?.first?["output"]?.stringValue ?? "{}").utf8))
+    }
+
+    func testDeclarationsAreReadWithTheirStatements() {
+        let declared = LeanProver.declarations(in: Self.skeleton)
+        XCTAssertEqual(declared.map(\.name), ["step1", "step2", "main"])
+        XCTAssertEqual(declared.first?.statement, "(p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even p")
+    }
+
+    func testTheProbeMapsWhatMainUses() throws {
+        let check = try XCTUnwrap(LeanCheck(.object(["ok": .bool(true), "sorries": .array([]), "messages": .array([
+            .object(["severity": .string("info"), "text": .string("manicule-edge _private.0.main._proof_1 _private.0.step3\nmanicule-edge _private.0.step3 _private.0.step1\nmanicule-edge _private.0.step1._proof_1 _private.0.step1")]),
+        ])])))
+        let graph = LeanProver.localUses(in: check)
+        XCTAssertTrue(LeanProver.reaches(graph, from: "main", to: "step1"), "through step3")
+        XCTAssertFalse(LeanProver.reaches(graph, from: "main", to: "step2"))
+        XCTAssertTrue(LeanProver.probed("x", banning: [], mapping: true).contains("if true then"))
+    }
+
+    func testAPlanIsCheckedReviewedAndThenHeldTo() async throws {
+        reset([Self.plan("p1", Self.skeleton), Self.agreed, Self.check("c1", Self.departing), Self.check("c2", Self.filledIn),
+               Self.answer(proved: true, lean: "")], lean: Self.probing)
+        let proof = try finished(try await prover().start(claim: "p² = 2q² makes p and q even", approach: "parity", context: ""))
+        XCTAssertTrue(proof.proved)
+        XCTAssertEqual(proof.lean, Self.filledIn)
+        let review = ProverStubProtocol.proverBodies[1]
+        XCTAssertEqual(review["instructions"]?.stringValue, LeanProver.planBrief)
+        XCTAssertEqual(review["input"]?.arrayValue?.first?["content"]?.stringValue?.contains("step1 : (p q : ℤ)"), true)
+        XCTAssertEqual(try output(2)["accepted"], .bool(true))
+        let departed = try output(3)
+        XCTAssertEqual(departed["clean"], .bool(false))
+        XCTAssertEqual(departed["plan"]?.arrayValue?.first?.stringValue?.hasPrefix("step1's statement differs from the plan"), true)
+        XCTAssertNil(try output(4)["plan"], "the filled-in file keeps to the plan")
+    }
+
+    func testAPlanWhoseStepIsTheClaimGoesBackWithoutAReview() async throws {
+        let claimAsStep = "lemma step1 : Irrational (Real.sqrt 2) := sorry\ntheorem main : Irrational (Real.sqrt 2) := step1"
+        reset([Self.plan("p1", claimAsStep), Self.answer(proved: false, lean: "")], lean: Self.probing)
+        _ = try await prover().start(claim: "√2 is irrational", approach: "parity", context: "")
+        let out = try output(1)
+        XCTAssertEqual(out["accepted"], .bool(false))
+        XCTAssertEqual(out["problems"]?.arrayValue?.first?.stringValue?.hasPrefix("step1 states the claim itself"), true)
+        XCTAssertEqual(ProverStubProtocol.proverBodies.count, 2, "no reviewer was asked")
+    }
+
+    func testTheReviewersProblemsSendThePlanBack() async throws {
+        let seen = Seen()
+        reset([Self.plan("p1", Self.skeleton), Self.verdict(#"{"accepted": false, "problems": ["step2 should come from step1 by the approach's descent."]}"#),
+               Self.answer(proved: false, lean: "")], lean: Self.probing)
+        _ = try await prover { await seen.add($0) }.start(claim: "c", approach: "descent", context: "")
+        let out = try output(2)
+        XCTAssertEqual(out["accepted"], .bool(false))
+        XCTAssertEqual(out["problems"]?.arrayValue?.first?.stringValue, "step2 should come from step1 by the approach's descent.")
+        let notes = await seen.steps.compactMap { step -> String? in if case .note(let text) = step { return text } else { return nil } }
+        XCTAssertEqual(notes.first?.hasPrefix("Reworking the plan"), true)
+    }
+
+    func testLeansErrorsInAPlanStayWithTheProver() async throws {
+        let seen = Seen()
+        reset([Self.plan("p1", Self.skeleton), Self.answer(proved: false, lean: "")], lean: { _ in
+            #"{"ok":false,"messages":[{"severity":"error","line":3,"text":"unsolved goals"}],"sorries":[],"elapsed_s":0.1}"#
+        })
+        _ = try await prover { await seen.add($0) }.start(claim: "c", approach: "parity", context: "")
+        let out = try output(1)
+        XCTAssertEqual(out["problems"]?.arrayValue?.first?.stringValue, "line 3: unsolved goals")
+        XCTAssertEqual(ProverStubProtocol.proverBodies.count, 2, "no reviewer for a plan Lean rejects")
+        let notes = await seen.steps.filter { if case .note = $0 { return true } else { return false } }
+        XCTAssertTrue(notes.isEmpty, "the student isn't shown Lean's errors")
+    }
+
+    func testMathlibsProofOfTheClaimIsNamedAndItsUseRefused() async throws {
+        reset([Self.plan("p1", Self.skeleton), Self.agreed, Self.check("c1", Self.usingTheClaim), Self.answer(proved: false, lean: "")], lean: Self.probing)
+        ProverStubProtocol.search = { _ in #"""
+            {"matches":[{"name":"irrational_sqrt_two","statement":"Irrational √2","found_by":["semantic"],"score":0.844},
+                        {"name":"irrational_sqrt_natCast_iff","statement":"∀ {n : ℕ}, Irrational √↑n ↔ ¬IsSquare n","found_by":["semantic"],"score":0.663}]}
+            """# }
+        _ = try await prover().start(claim: "c", approach: "parity", context: "")
+        XCTAssertEqual(ProverStubProtocol.searches.first?["query"]?.stringValue, "∀ (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2), Even p ∧ Even q")
+        XCTAssertEqual(try output(2)["mathlib_has"]?.arrayValue?.count, 1, "only the close match")
+        let used = try output(3)
+        XCTAssertEqual(used["clean"], .bool(false))
+        XCTAssertEqual(used["not_allowed"]?.arrayValue?.first?.stringValue?.hasPrefix("step1 uses irrational_sqrt_two"), true)
+    }
+
+    func testAProofWithNoPlanIsAskedForOne() async throws {
+        reset([Self.check("c1", Self.filledIn), Self.answer(proved: true, lean: ""), Self.plan("p1", Self.filledIn), Self.agreed,
+               Self.answer(proved: true, lean: "")], lean: Self.probing)
+        let proof = try finished(try await prover().start(claim: "c", approach: "parity", context: ""))
+        XCTAssertTrue(proof.proved)
+        XCTAssertEqual(try output(1)["plan"]?.stringValue?.hasPrefix("No plan agreed yet"), true)
+        XCTAssertEqual(ProverStubProtocol.proverBodies[2]["input"]?.arrayValue?.first?["content"]?.stringValue?.contains("call set_plan") ?? false
+                       || ProverStubProtocol.proverBodies[2]["input"]?.arrayValue?.first?["content"]?.stringValue?.contains("Call set_plan") ?? false, true)
+    }
+
+    func testAnAnswerToAQuestionBecomesPartOfTheAgreedApproach() async throws {
+        reset([Self.call("q1", .object(["question": .string("Parity fails here. Try descent instead?")]), name: "ask_user"),
+               Self.plan("p1", Self.skeleton), Self.agreed, Self.answer(proved: false, lean: "")], lean: Self.probing)
+        let prover = prover()
+        _ = try await prover.start(claim: "c", approach: "parity", context: "")
+        _ = try await prover.answer("Yes, use descent.")
+        let review = ProverStubProtocol.proverBodies[2]["input"]?.arrayValue?.first?["content"]?.stringValue ?? ""
+        XCTAssertTrue(review.contains("The student answered: Yes, use descent."))
+    }
+
+    func testMainsBindersBecomeAForAll() {
+        XCTAssertEqual(LeanProver.conclusion(of: "Irrational (Real.sqrt 2)"), "Irrational (Real.sqrt 2)")
+        XCTAssertEqual(LeanProver.conclusion(of: "(p q : ℤ) (h : p ^ 2 = 2 * q ^ 2) : Even (p ^ 2)"),
+                       "∀ (p q : ℤ) (h : p ^ 2 = 2 * q ^ 2), Even (p ^ 2)")
+        XCTAssertEqual(LeanProver.conclusion(of: "∀ x : ℝ, 0 ≤ x ^ 2"), "∀ x : ℝ, 0 ≤ x ^ 2", "a ∀'s colon isn't a binder's")
+    }
+
+    func testTheProbeNamesTheDeclarationThatUsesALemma() throws {
+        let check = try XCTUnwrap(LeanCheck(.object(["ok": .bool(true), "sorries": .array([]), "messages": .array([
+            .object(["severity": .string("info"), "line": .number(9), "text": .string("manicule-uses _private.0.step2 irrational_sqrt_natCast_iff\nmanicule-uses _private.0.step2._proof_1 irrational_sqrt_natCast_iff")]),
+        ])])))
+        let uses = LeanProver.offLimitUses(in: check)
+        XCTAssertEqual(uses.map(\.declaration), ["step2"])
+        XCTAssertEqual(uses.map(\.lemma), ["irrational_sqrt_natCast_iff"])
+        XCTAssertEqual(LeanProver.probed("x", banning: []), "x", "nothing banned, nothing added")
+        XCTAssertTrue(LeanProver.probed("x", banning: ["a.b", "not a name"]).contains("[`a.b]"))
     }
 
     func testProgressReachesThePanel() async throws {

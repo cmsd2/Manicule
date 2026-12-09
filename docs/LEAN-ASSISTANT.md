@@ -96,9 +96,29 @@ Responses API, in a loop like a coding agent:
 
 - **Tools:** `lean_check`, which compiles the whole file and returns errors, sorry goals, "Try this" suggestions and
   `did_you_mean`; `search_mathlib`; `show_progress`, a line for the user; and `ask_user`, which pauses the loop.
-- **Shape of a proof:** one lemma per step (`step1`, `step2`, …), each with its hypotheses, then `theorem main` proved
-  from them. It may not prove `main` or a step by quoting the theorem that is the claim. That keeps the argument, which
-  is the point.
+- **Plan first.** Before proving anything, the prover calls `set_plan` with a skeleton: one lemma per step of the
+  agreed approach (`step1`, `step2`, …), each stated with its hypotheses and proved by `sorry`, and `theorem main` proved
+  from them. The app checks it in Lean and a reviewer reads it against the approach. That's a second request to the
+  same model at low effort, which sees only the statements and main's proof. Once accepted, the statements of the steps
+  and of main are fixed. The prover replaces each `sorry` and may add helper lemmas. Each step is one move on paper,
+  such as "p is even", so a Mathlib shortcut has nothing to settle: it could prove that p is even, not the claim.
+- **Why a skeleton.** Steering happens once, before the work, on about ten lines. An earlier design reviewed the
+  finished proof instead. It sent back correct proofs because "Mathlib already has this", and cost about 40 s a time.
+- **The probe.** When there's a plan, every check carries a short Lean program after the file. It reads the proof terms
+  of the file's own declarations, so `simp` and dot notation hide nothing, and prints which of the file's declarations
+  each one uses. The app uses that to confirm main still uses every planned step. Each check compares the file with the
+  plan: a changed or missing statement, or a step main no longer uses, makes the check not clean, and the prover is
+  told what the plan says.
+- **Mathlib's own proof of the claim.** At `set_plan`, the app searches Mathlib by main's statement. Lemmas that score
+  0.8 or more in meaning restate the claim (measured: 0.82–0.89 for restatements, up to about 0.77 for unrelated
+  lemmas). They come back as `mathlib_has`, as information: the student wants the argument. The probe also reports any
+  use of them, and a file that uses one doesn't count.
+- **A plan that's wrong.** When a step won't check after a few tries, the prover first tests whether it is false, with
+  `decide` or `norm_num` on small cases or by proving its negation. Whether the step is false or just stuck, it doesn't
+  change the plan on its own. It asks the user with `ask_user`, giving the counterexample or the stuck step and the plan
+  it would try instead, then calls `set_plan` again once they agree. The user's answer becomes part of the approach
+  the reviewer checks against.
+- **No plan.** A prover that reports a proof without one is asked once to put its file through `set_plan`.
 - **Budget:** 8 minutes of working time, not counting time waiting for the user, and up to 40 checks. It plans at medium
   reasoning effort and fixes at low. When the budget runs out its tools are taken away, and it must report.
 - **The final answer** is JSON: whether it proved it, the statement of `main`, a one-sentence idea, and the steps, each
@@ -215,3 +235,6 @@ A derivation or a calculation passes. The gate can't stop speech, which is why s
   the user can judge.
 - Checks use a fixed subset of Mathlib. `full_mathlib` exists in the service but the app doesn't use it yet.
 - Steering adds about half a second before each reply on OpenAI, while the transcript arrives.
+- The restatement threshold can name an unrelated lemma that happens to score high (`Nat.sum_range_mul_choose` for the
+  sum of `0..n`). That costs nothing unless the proof needed it. The plan review is a model's judgement. After three
+  plans the next one stands as it is.
