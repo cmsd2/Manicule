@@ -5,11 +5,12 @@ import SwiftUI
 struct LeanSettingsSection: View {
     @AppStorage(LeanSettings.endpointKey) private var endpoint = ""
     @AppStorage(LeanProver.modelKey) private var proverModel = ""
+    @AppStorage(LeanProver.priorityKey) private var proverPriority = false
     @State private var testing = false
     @State private var outcome: String?
 
     var body: some View {
-        SettingsSection("Lean", note: "The assistant can check maths in Lean, against Mathlib, on a server you deploy in your own AWS account with manicule-cloud. Give the deployment's EndpointUrl and the access key of an IAM user that holds only its InvokePolicyArn. The key stays in this device's keychain, and the code to check goes only to your server. The server stops when idle, so the first check after a pause takes about 20 seconds. Proofs are worked out by the prover model with your OpenAI API key, checking every step in Lean.") {
+        SettingsSection("Lean", note: "The assistant can check maths in Lean, against Mathlib, on a server you deploy in your own AWS account with manicule-cloud. Give the deployment's EndpointUrl and the access key of an IAM user that holds only its InvokePolicyArn. The key stays in this device's keychain, and the code to check goes only to your server. The server stops when idle, so the first check after a pause takes about 20 seconds. Proofs are worked out by the prover model with your OpenAI API key, checking every step in Lean. Faster Proofs asks OpenAI for priority processing, which answers sooner and costs more per token.") {
             SettingsTextRow(title: "Service Address", prompt: "https://….lambda-url.eu-west-1.on.aws/", text: $endpoint,
                             identifier: "settings.lean.endpoint")
             if !endpoint.trimmingCharacters(in: .whitespaces).isEmpty, LeanSettings.endpoint(endpoint) == nil {
@@ -22,6 +23,9 @@ struct LeanSettingsSection: View {
             KeyRow(title: "Secret Access Key", account: LeanSettings.secretKeyAccount)
             KeyRow(title: "Session Token (Only for Temporary Keys)", account: LeanSettings.sessionTokenAccount)
             SettingsTextRow(title: "Prover Model", prompt: LeanProver.defaultModel, text: $proverModel, identifier: "settings.lean.prover.model")
+            Toggle("Faster Proofs (Priority Processing)", isOn: $proverPriority)
+                .accessibilityIdentifier("settings.lean.prover.priority")
+                .settingsRow()
             HStack(spacing: Space.x3) {
                 Text(outcome ?? String(localized: "Starts the server if it is stopped."))
                     .foregroundStyle(outcome == nil ? Color.textSecondary : Color.ink)

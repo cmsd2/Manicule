@@ -52,6 +52,9 @@ actor LeanProver {
     /// A capable reasoning model on the OpenAI API, used until Settings › Lean names another.
     static let defaultModel = "gpt-5.5"
     static let modelKey = "lean.prover.model"
+    /// Whether the prover asks OpenAI for priority processing: faster answers at a higher price per token.
+    static let priorityKey = "lean.prover.priority"
+    static var usesPriority: Bool { UserDefaults.standard.bool(forKey: priorityKey) }
 
     static var model: String {
         let set = UserDefaults.standard.string(forKey: modelKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -83,6 +86,8 @@ actor LeanProver {
         /// How hard the model reasons when planning, and when fixing a step after Lean's reply.
         var planningEffort = "medium"
         var fixingEffort = "low"
+        /// OpenAI's service tier, "priority" for faster answers, or nil for the account's default.
+        var serviceTier: String? = LeanProver.usesPriority ? "priority" : nil
     }
 
     let lean: LeanClient
@@ -172,6 +177,13 @@ actor LeanProver {
         String(format: "%.1f", Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18)
     }
 
+    /// A request with the service tier set, when one is asked for.
+    static func tiered(_ body: JSONValue, _ tier: String?) -> JSONValue {
+        guard let tier, case .object(var fields) = body else { return body }
+        fields["service_tier"] = .string(tier)
+        return .object(fields)
+    }
+
     /// One line for the log about a model call: how long it took, how hard it thought, and what it asked for.
     static func roundLog(_ reply: JSONValue, effort: String, took: Duration) -> String {
         let usage = reply["usage"]
@@ -180,8 +192,9 @@ actor LeanProver {
         let read = usage?["input_tokens"]?.intValue ?? 0
         let cached = usage?["input_tokens_details"]?["cached_tokens"]?.intValue ?? 0
         let calls = functionCalls(in: reply).map(\.name)
-        return String(format: "Prover round: %@ s at %@ effort, %d tokens read (%d cached), %d written (%d thinking); ",
-                      seconds(took), effort, read, cached, wrote, thought) + (calls.isEmpty ? "answered." : "calls \(calls.joined(separator: ", ")).")
+        let tier = reply["service_tier"]?.stringValue.map { ", \($0) tier" } ?? ""
+        return String(format: "Prover round: %@ s at %@ effort%@, %d tokens read (%d cached), %d written (%d thinking); ",
+                      seconds(took), effort, tier, read, cached, wrote, thought) + (calls.isEmpty ? "answered." : "calls \(calls.joined(separator: ", ")).")
     }
 
     private var isSpent: Bool { checks >= budget.checks || working >= budget.time }
@@ -306,7 +319,7 @@ actor LeanProver {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try body.serialized(pretty: false)
+        request.httpBody = try Self.tiered(body, budget.serviceTier).serialized(pretty: false)
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else { throw AIFailure(message: AIClient.problem(in: data, status: status)) }

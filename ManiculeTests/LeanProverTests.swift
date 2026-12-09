@@ -222,6 +222,9 @@ final class LeanProverTests: XCTestCase {
         ]), "output": .array([.object(["type": .string("function_call"), "name": .string("lean_check"), "call_id": .string("c")])])])
         XCTAssertEqual(LeanProver.roundLog(reply, effort: "low", took: .milliseconds(12_340)),
                        "Prover round: 12.3 s at low effort, 5000 tokens read (4000 cached), 900 written (700 thinking); calls lean_check.")
+        var tiered = reply.objectValue ?? [:]
+        tiered["service_tier"] = .string("priority")
+        XCTAssertTrue(LeanProver.roundLog(.object(tiered), effort: "low", took: .seconds(1)).hasPrefix("Prover round: 1.0 s at low effort, priority tier,"))
     }
 
     func testTheVoiceIsToldPlainlyWhatTheProverDid() {
@@ -475,6 +478,20 @@ final class LeanProverTests: XCTestCase {
         }
         let proof = try finished(try await prover().start(claim: "c", approach: "a", context: ""))
         XCTAssertFalse(proof.proved, "a claim of proof without a clean check doesn't count")
+    }
+
+    func testPriorityProcessingIsAskedForOnlyWhenSwitchedOn() async throws {
+        XCTAssertNil(LeanProver.tiered(.object(["model": .string("m")]), nil)["service_tier"])
+        XCTAssertEqual(LeanProver.tiered(.object(["model": .string("m")]), "priority")["service_tier"], .string("priority"))
+        reset([Self.answer(proved: false, lean: "")])
+        var budget = LeanProver.Budget()
+        budget.serviceTier = "priority"
+        _ = try await prover(budget: budget).start(claim: "c", approach: "a", context: "")
+        XCTAssertEqual(ProverStubProtocol.proverBodies.first?["service_tier"], .string("priority"))
+        reset([Self.answer(proved: false, lean: "")])
+        budget.serviceTier = nil
+        _ = try await prover(budget: budget).start(claim: "c", approach: "a", context: "")
+        XCTAssertNil(ProverStubProtocol.proverBodies.first?["service_tier"])
     }
 
     func testProgressReachesThePanel() async throws {
