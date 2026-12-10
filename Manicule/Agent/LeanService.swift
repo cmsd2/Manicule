@@ -539,7 +539,8 @@ extension LeanClient {
     /// The service keeps recent runs, so cells that begin with an earlier call's run only the new ones.
     func evaluate(_ cells: [(id: String, code: String)]) async throws -> MaximaResult {
         let arguments: [String: JSONValue] = ["cells": .array(cells.map { .object(["id": .string($0.id), "code": .string($0.code)]) })]
-        guard let result = MaximaResult(try await call("maxima_evaluate", arguments, attempts: 3)) else {
+        // One attempt: the service already waits up to 90 s for Maxima to start, and a voice turn can't wait longer.
+        guard let result = MaximaResult(try await call("maxima_evaluate", arguments)) else {
             throw LeanError.unavailable(String(localized: "Maxima gave an unexpected answer."))
         }
         return result

@@ -5,7 +5,7 @@ import SwiftUI
 struct MaximaShown: Equatable {
     /// The Maxima the assistant ran, as it wrote it.
     var code: String
-    /// The result as TeX the panel's typesetter can set, between `$$`; nil when it can't, and `text` is shown instead.
+    /// The result as TeX the panel's typesetter can set; nil when it can't, and `text` is shown instead.
     var tex: String?
     /// The result in Maxima's own one-line form.
     var text: String
@@ -74,10 +74,74 @@ struct MaximaPlot: Equatable {
 enum MaximaTeX {
     static func panel(_ latex: String) -> String? {
         let converted = converted(latex)
-        guard !converted.isEmpty else { return nil }
-        let font = CTFontCreateWithName("Helvetica" as CFString, 17, nil)
-        guard MathFormula(converted, size: 17, display: true, textFont: font) != nil else { return nil }
-        return "$$\(converted)$$"
+        guard !converted.isEmpty, width(of: converted, size: 17) != nil else { return nil }
+        return converted
+    }
+
+    /// How wide a formula is set as a display beside text of `size`, as the panel sets it; nil when it can't be set.
+    static func width(of tex: String, size: CGFloat) -> CGFloat? {
+        let font = UIFont.systemFont(ofSize: size) as CTFont
+        return MathFormula(tex, size: MathFormula.size(beside: font), display: true, textFont: font)?.width
+    }
+
+    /// A long result in lines no wider than `width`, broken before a + or − or = at its top level, or after a comma in a
+    /// list such as solve's. A piece too wide on its own stays whole, and the panel fits it by setting it smaller.
+    static func lines(_ tex: String, width: CGFloat, size: CGFloat) -> [String] {
+        guard let whole = Self.width(of: tex, size: size), whole > width else { return [tex] }
+        var (pieces, list) = self.pieces(tex)
+        guard pieces.count > 1 else { return [tex] }
+        if list {
+            pieces[0] = "[" + pieces[0]
+            pieces[pieces.count - 1] += "]"
+        }
+        var lines: [String] = [], current = pieces[0]
+        for piece in pieces.dropFirst() {
+            let joined = current + piece
+            if let fits = Self.width(of: joined, size: size), fits <= width {
+                current = joined
+            } else {
+                lines.append(current)
+                current = (list ? "" : "\\quad ") + piece.trimmingCharacters(in: .whitespaces)
+            }
+        }
+        lines.append(current)
+        return lines
+    }
+
+    /// Where a formula can break: the text between break points, and whether it was a bracketed list, now unbracketed.
+    static func pieces(_ tex: String) -> (pieces: [String], list: Bool) {
+        var body = tex.trimmingCharacters(in: .whitespaces)
+        let list = body.hasPrefix(#"\left["#) && body.hasSuffix(#"\right]"#)
+        if list { body = String(body.dropFirst(6).dropLast(7)) }
+        let chars = Array(body)
+        var pieces: [String] = [], start = 0, depth = 0, index = 0
+        func at(_ word: String) -> Bool {
+            let word = Array(word)
+            return index + word.count <= chars.count && Array(chars[index..<(index + word.count)]) == word
+        }
+        while index < chars.count {
+            if at(#"\left"#) { depth += 1; index += 5; continue }
+            if at(#"\right"#) { depth -= 1; index += 6; continue }
+            let char = chars[index]
+            if char == "\\", index + 1 < chars.count { index += 2; continue }
+            if char == "{" { depth += 1 } else if char == "}" { depth -= 1 }
+            if depth == 0 {
+                if list, char == "," {
+                    pieces.append(String(chars[start...index]))
+                    start = index + 1
+                } else if !list, "+-=".contains(char), index > start {
+                    // A sign that follows another operator, or opens the formula, is a minus sign, not a place to break.
+                    let before = chars[..<index].last { !$0.isWhitespace }
+                    if let before, !"+-=({[^_,".contains(before) {
+                        pieces.append(String(chars[start..<index]))
+                        start = index
+                    }
+                }
+            }
+            index += 1
+        }
+        pieces.append(String(chars[start...]))
+        return (pieces.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }, list)
     }
 
     static func converted(_ latex: String) -> String {
@@ -152,7 +216,7 @@ struct MaximaCard: View {
                 .foregroundStyle(Color.textSecondary)
                 .textSelection(.enabled)
             if let tex = shown.tex {
-                TeXText(text: tex, size: 18)
+                MaximaFormula(tex: tex)
             } else if !shown.text.isEmpty {
                 Text(shown.text)
                     .font(.system(.body, design: .monospaced))
@@ -175,6 +239,20 @@ struct MaximaCard: View {
             Button { UIPasteboard.general.string = shown.text } label: { Label("Copy the Result", systemImage: "doc.on.doc") }
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// A result set as displayed maths, in as many lines as the panel's width needs.
+struct MaximaFormula: View {
+    let tex: String
+    var size: CGFloat = 18
+    @State private var width: CGFloat = 0
+
+    var body: some View {
+        // A display leaves room beside it for a full stop, so the lines are measured a little short of the width.
+        let room = max(width - size * 1.5, 120)
+        TeXText(text: MaximaTeX.lines(tex, width: width > 0 ? room : .infinity, size: size).map { "$$\($0)$$" }.joined(separator: "\n"), size: size)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
     }
 }
 

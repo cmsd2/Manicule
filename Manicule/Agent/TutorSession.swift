@@ -81,7 +81,12 @@ final class TutorSession: AudioSessionUser {
     private(set) var lines: [Line] = []
     /// How many of the lines are in the log already.
     private var loggedLines = 0
-    var isMuted = false { didSet { audio?.isMuted = isMuted } }
+    var isMuted = false {
+        didSet {
+            audio?.isMuted = isMuted
+            if isMuted, !oldValue { client?.microphoneMuted() }
+        }
+    }
     /// Sends a new picture whenever the writing on the page settles, so the tutor can follow along.
     var watchesWriting = false { didSet { if watchesWriting != oldValue { watchChanged() } } }
     @ObservationIgnored private var isKeeping = false
@@ -142,6 +147,7 @@ final class TutorSession: AudioSessionUser {
     private static let resumeWindow: TimeInterval = 110 * 60
     @ObservationIgnored private var studentTalking = false
     @ObservationIgnored private var thinks = false
+    @ObservationIgnored private var teXGate = TeXGate()
     /// Whether this connection has lean_check: set when it connects, from Settings › Lean.
     @ObservationIgnored private var checksInLean = false
     /// Whether this connection has prove_in_lean: Lean is set up and there is an OpenAI key for the prover.
@@ -896,6 +902,14 @@ final class TutorSession: AudioSessionUser {
 
     /// Starts the Lean service as a session starts, so it is ready by the time a check is needed. It returns at once.
     private func warmLean() {
+        // Only OpenAI's voice holds turns for steering, and the classifier is for steering. It runs before the client exists.
+        if TutorSettings.liveProvider == .openAI, LeanSettings.isConfigured, let key = AIKeys.read(.openAI) {
+            Task {
+                let started = Date.now
+                await TurnClassifier(key: key).warm()
+                TutorLog.write("Turn classifier warmed in \(String(format: "%.2f", Date.now.timeIntervalSince(started))) s.")
+            }
+        }
         guard let lean = LeanSettings.client() else { return }
         Task {
             do {
@@ -930,6 +944,14 @@ final class TutorSession: AudioSessionUser {
                 return .object(["computed": .bool(false), "error": .string(result.error ?? "Maxima stopped without saying why."),
                                 "next": .string("Fix the Maxima and call maxima_evaluate again. Don't give a result Maxima didn't give.")])
             }
+            if Self.isOnlyText(result) {
+                // Strings give nothing back but themselves: the voice was showing formulas, which is show_math's job.
+                maximaCells = Array(cells.dropLast())
+                TutorLog.write("Maxima only gave back text; the voice is pointed at show_math.")
+                return .object(["computed": .bool(false),
+                                "error": .string("Maxima only gave back the text it was sent, so nothing was shown."),
+                                "next": .string("To show formulas that are known rather than worked out, call show_math with them in LaTeX.")])
+            }
             maximaCells = cells
             let shown = MaximaShown(code: code, result: result)
             lines.append(Line(speaker: .shown, text: shown.transcript, time: .now, computed: shown))
@@ -945,6 +967,13 @@ final class TutorSession: AudioSessionUser {
             append(String(localized: "Couldn't compute in Maxima: \(error.localizedDescription)"), by: .note)
             return .object(["error": .string("Maxima couldn't run: \(error.localizedDescription) Say you couldn't compute it; don't give a result from memory.")])
         }
+    }
+
+    /// Whether a result is only text Maxima was given: a string, or a list of strings, with no plot.
+    nonisolated static func isOnlyText(_ result: MaximaResult) -> Bool {
+        guard result.plot == nil else { return false }
+        let value = result.text.trimmingCharacters(in: .whitespaces)
+        return value.range(of: #"^\[?\s*"(?:[^"\\]|\\.)*"(?:\s*,\s*"(?:[^"\\]|\\.)*")*\s*\]?$"#, options: .regularExpression) != nil
     }
 
     /// The cells to send: the newest, within the service's limits of 200 cells and 64 KB.
@@ -1075,18 +1104,55 @@ final class TutorSession: AudioSessionUser {
     /// away, started by the app rather than left to the model, and the model is told for this turn to give only the idea;
     /// an answer to the prover's question is pointed out to it. Anything else is answered as usual.
     private func steerTurn(after said: String) {
-        var steering: String?
+        guard let client else { return }
+        let turn = client.heldTurn
         if provesInLean, let question = proverAsks {
-            steering = "The prover asked the user: \(question) If what they just said answers it, call answer_prover with their answer now."
-        } else if provesInLean, prover == nil, Self.asksForProof(said) {
+            client.replyToTurn(steering: "The prover asked the user: \(question) If what they just said answers it, call answer_prover with their answer now.", turn: turn)
+            return
+        }
+        guard checksInLean || provesInLean else {
+            client.replyToTurn(steering: nil, turn: turn)
+            return
+        }
+        // Words that already say proof or calculation are enough: the reply goes at once. Only the rest wait for the model.
+        let byWords = Self.keywordKind(said)
+        guard byWords == .other, let key = AIKeys.read(.openAI) else {
+            TutorLog.write("Turn \(turn): \(byWords.rawValue), by keywords.")
+            steer(said, as: byWords, turn: turn)
+            return
+        }
+        let recent = lines.dropLast().suffix(6).filter { $0.speaker == .student || $0.speaker == .tutor }
+            .map { "\($0.speaker == .student ? "User" : "Assistant"): \(String($0.text.prefix(300)))" }
+        let classifier = TurnClassifier(key: key)
+        Task { [weak self] in
+            let started = Date.now
+            let classified = await classifier.classify(said, recent: recent)
+            let kind = classified ?? .other
+            TutorLog.write("Turn \(turn): \(kind.rawValue), \(classified == nil ? "the classifier gave no answer" : "by \(TurnClassifier.model)") in \(String(format: "%.2f", Date.now.timeIntervalSince(started))) s.")
+            self?.steer(said, as: kind, turn: turn)
+        }
+    }
+
+    /// The kind of a turn by its words alone, for when the classifier can't answer.
+    nonisolated static func keywordKind(_ said: String) -> TurnClassifier.Kind {
+        asksForProof(said) ? .proof : asksForCalculation(said) ? .calculation : .other
+    }
+
+    /// Lets the held reply go, with a note for a proof or a calculation.
+    private func steer(_ said: String, as kind: TurnClassifier.Kind, turn: Int) {
+        var steering: String?
+        switch kind {
+        case .proof where provesInLean && prover == nil:
             TutorLog.write("A request for a proof: the app hands it to the prover.")
             steering = Self.proofSteering
             startProver(for: said)
-        } else if checksInLean, Self.asksForCalculation(said) {
+        case .calculation where checksInLean:
             TutorLog.write("A request for a calculation: the voice is told to compute it in Maxima.")
             steering = Self.calculationSteering
+        default:
+            break
         }
-        client?.replyToTurn(steering: steering)
+        client?.replyToTurn(steering: steering, turn: turn)
     }
 
     static let proofSteering = """
@@ -1099,6 +1165,7 @@ final class TutorSession: AudioSessionUser {
     #if DEBUG
     /// Results as the service gave them, for the demo panel.
     static let demoMaxima: [(String, String)] = [
+        ("expand((x + y)^10);", #"{"id":"c0","ok":true,"text":"y^10+10*x*y^9+...","latex":"y^{10}+10\\,x\\,y^9+45\\,x^2\\,y^8+120\\,x^3\\,y^7+210\\,x^4\\,y^6+252\\,x^5\\,y^5+210\\,x^6\\,y^4+120\\,x^7\\,y^3+45\\,x^8\\,y^2+10\\,x^9\\,y+x^{10}"}"#),
         ("integrate(exp(-x^2), x);", #"{"id":"c1","ok":true,"text":"(sqrt(%pi)*erf(x))/2","latex":"{{\\sqrt{\\pi}\\,\\mathrm{erf}\\left(x\\right)}\\over{2}}"}"#),
         ("matrix([1,2],[3,4]);", #"{"id":"c2","ok":true,"text":"matrix([1,2],[3,4])","latex":"\\ifx\\endpmatrix\\undefined\\pmatrix{\\else\\begin{pmatrix}\\fi 1&2\\cr 3&4\\cr \\ifx\\endpmatrix\\undefined}\\else\\end{pmatrix}\\fi "}"#),
         ("ax_draw2d(explicit(sin(x), x, -%pi, %pi), explicit(cos(x), x, -%pi, %pi));",
@@ -1117,7 +1184,7 @@ final class TutorSession: AudioSessionUser {
         let patterns = [
             #"\bintegra(l|ls|te|tes|ted|ting|tion)\b"#, #"\bantiderivative\b"#, #"\bderivatives?\b"#, #"\bdifferentiat(e|es|ed|ing)\b"#,
             #"\bsolv(e|es|ed|ing)\b"#, #"\broots? of\b"#, #"\bfactori[sz](e|es|ed|ing)\b"#, #"\bfactor (this|that|it|the)\b"#,
-            #"\bsimplif(y|ies|ied|ying)\b"#, #"\bexpand\b"#, #"\blimits? of\b"#, #"\bsum of\b"#, #"\bseries\b"#,
+            #"\bsimplif(y|ies|ied|ying)\b"#, #"\bexpan(d|ds|ded|ding|sion)\b"#, #"\blimits? of\b"#, #"\bsum of\b"#, #"\bseries\b"#,
             #"\b(taylor|maclaurin)\b"#, #"\beigen(value|vector)s?\b"#, #"\bdeterminant\b"#, #"\binverse of\b"#,
             #"\b(calculate|compute|evaluate|work out)\b"#, #"\bwhat('s| is) [-\d(√]"#, #"\bhow much is\b"#,
         ]
@@ -1132,6 +1199,7 @@ final class TutorSession: AudioSessionUser {
             #"\bshow (me )?(that|why)\b"#, #"\bdemonstrate (that|why)\b"#, #"\bexplain why\b"#,
             #"\bwhy (is|does|do|are|must|can't|cannot|isn't|doesn't)\b"#,
             #"\bunderstand (the|this|that|why|how)\b.*\b(proof|argument|theorem|result|lemma|holds|works|true)\b"#,
+            #"\bunderstand why\b"#,
         ]
         let lower = said.lowercased()
         return patterns.contains { lower.range(of: $0, options: .regularExpression) != nil }
@@ -1311,15 +1379,20 @@ final class TutorSession: AudioSessionUser {
             return .string("The graph of \(functions.joined(separator: ", ")) is on the page, in the middle of what the user sees. It is theirs to move, resize or edit; don't draw it again.")
         }
         if provesInLean, [.show, .write, .writeMath].contains(tool),
-           Self.looksLikeProof([args["latex"]?.stringValue, args["text"]?.stringValue].compactMap { $0 }.joined(separator: "\n")) {
+           Self.looksLikeProof((Self.sentTeX(args["latex"]) + [args["text"]?.stringValue].compactMap { $0 }).joined(separator: "\n")) {
             TutorLog.write("Refused \(tool.rawValue): it looks like a proof Lean hasn't checked.")
             return .object(["error": .string("That looks like a proof, and the user must only see proofs Lean has checked. Nothing was shown. Agree the approach with the user if there's a choice, then call prove_in_lean; it shows the checked proof itself.")])
         }
         if tool == .show {
-            let latex = args["latex"]?.stringValue ?? "", text = args["text"]?.stringValue ?? ""
-            guard let shown = Self.panelTeX(latex: latex, text: text) else { return Self.badArguments }
-            if Self.hasDelimiters(latex) || shown.repaired {
-                TutorLog.write("show_math TeX needed repair: \(Self.hasDelimiters(latex) ? "delimiters in latex" : "delimiters in text").")
+            let sent = Self.sentTeX(args["latex"]), text = args["text"]?.stringValue ?? ""
+            guard let shown = Self.panelTeX(formulas: Self.formulas(from: args["latex"]), text: text) else { return Self.badArguments }
+            if let refusal = checkTeX(shown.text, tool: tool) { return refusal }
+            if sent.contains(where: Self.hasDelimiters) || shown.repaired {
+                TutorLog.write("show_math TeX needed repair: \(sent.contains(where: Self.hasDelimiters) ? "delimiters in latex" : "delimiters in text").")
+            }
+            if args["latex"]?.arrayValue == nil, !sent.isEmpty { TutorLog.write("show_math latex came as one string, not a list.") }
+            if sent.contains(where: { Self.unescapedNewlines($0) != $0 }) {
+                TutorLog.write("show_math TeX needed repair: \\n typed for line breaks.")
             }
             append(shown.text, by: .shown)
             return .string("Shown in the panel.")
@@ -1342,7 +1415,9 @@ final class TutorSession: AudioSessionUser {
         case .show:
             shape = nil
         case .write, .writeMath:
-            guard let raw = args[tool == .write ? "text" : "latex"]?.stringValue, !raw.isEmpty else { return Self.badArguments }
+            let raw = tool == .write ? args["text"]?.stringValue ?? "" : Self.formulas(from: args["latex"]).joined(separator: "\n")
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return Self.badArguments }
+            if let refusal = checkTeX(tool == .write ? Self.delimited(raw) : Self.displayed(raw), tool: tool) { return refusal }
             let placed = await placeText(raw, math: tool == .writeMath, place: args["place"]?.stringValue, at: point("x", "y"),
                                          width: args["width"]?.doubleValue, size: args["size"]?.stringValue, frame: frame)
             let id = layer.add(placed.shape, on: page)
@@ -1570,8 +1645,41 @@ final class TutorSession: AudioSessionUser {
     static func delimited(_ text: String) -> String {
         if text.contains("$") || text.contains("\\(") || text.contains("\\[") { return tidiedTeX(text) }
         if text.contains("\\begin{") { return "$$\(text.replacingOccurrences(of: "\n", with: " "))$$" }
-        let looksLikeTeX = text.range(of: #"\\[A-Za-z]+|[_^]\{|[A-Za-z0-9)][_^][A-Za-z0-9({]"#, options: .regularExpression) != nil
-        return looksLikeTeX ? "$\(text)$" : text
+        return text.components(separatedBy: "\n").map(mathRunsDelimited).joined(separator: "\n")
+    }
+
+    /// Whether a word carries TeX: a command, or a sub- or superscript.
+    nonisolated static func looksLikeTeX(_ word: some StringProtocol) -> Bool {
+        word.range(of: #"\\[A-Za-z]+|[_^]\{|[A-Za-z0-9)][_^][A-Za-z0-9({]"#, options: .regularExpression) != nil
+    }
+
+    /// Words with TeX in them, and the symbols and operators beside them, between dollar signs; the prose around them
+    /// stays words. A word is maths when it carries TeX or has no two letters in a row, such as x, (x, + or 2y; a run of
+    /// such words is set as one formula if any of them carries TeX. Punctuation that ends the run stays outside it.
+    nonisolated static func mathRunsDelimited(_ line: String) -> String {
+        let words = line.split(separator: " ", omittingEmptySubsequences: false)
+        func isMaths(_ word: Substring) -> Bool {
+            guard !word.isEmpty else { return false }
+            return looksLikeTeX(word) || word.range(of: #"[A-Za-z]{2}"#, options: .regularExpression) == nil
+        }
+        var out: [String] = [], run: [Substring] = []
+        func flush() {
+            guard !run.isEmpty else { return }
+            if run.contains(where: { looksLikeTeX($0) }) {
+                var formula = run.joined(separator: " ")
+                var tail = ""
+                while let last = formula.last, ".,;:".contains(last) { tail = String(last) + tail; formula.removeLast() }
+                out.append("$\(formula)$" + tail)
+            } else {
+                out.append(contentsOf: run.map(String.init))
+            }
+            run = []
+        }
+        for word in words {
+            if isMaths(word) { run.append(word) } else { flush(); out.append(String(word)) }
+        }
+        flush()
+        return out.joined(separator: " ")
     }
 
     /// An environment such as `aligned` runs over several lines, but a formula between single dollar signs has to stay on one
@@ -1638,22 +1746,118 @@ final class TutorSession: AudioSessionUser {
     /// TeX for formulas of their own, set as displayed equations: each line one equation, an environment such as `aligned`
     /// one equation whole. The model is asked for bare TeX and the app adds every delimiter, because the dollar signs it
     /// sent itself came unpaired often enough to show formulas as typed; any it sends anyway are dropped first.
-    static func displayed(_ latex: String) -> String {
-        let bare = bareTeX(latex).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !bare.isEmpty else { return "" }
-        if bare.contains("\\begin{") { return "$$\(bare.replacingOccurrences(of: "\n", with: " "))$$" }
+    static func displayed(_ latex: String) -> String { displayed(formulas(in: latex)) }
+
+    static func displayed(_ formulas: [String]) -> String { formulas.map { "$$\($0)$$" }.joined(separator: "\n") }
+
+    /// The bare formulas in TeX the model sent as one string: one per line, or an environment such as `aligned` whole.
+    static func formulas(in latex: String) -> [String] {
+        let bare = unescapedNewlines(bareTeX(latex)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bare.isEmpty else { return [] }
+        if bare.contains("\\begin{") { return [bare.replacingOccurrences(of: "\n", with: " ")] }
         return bare.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-            .map { "$$\($0)$$" }
-            .joined(separator: "\n")
+    }
+
+    /// The formulas in a tool's `latex`: one per item of a list, which is what the tools ask for, so no line break has to
+    /// survive JSON escaping. A model that sends one string anyway has it split by line.
+    static func formulas(from value: JSONValue?) -> [String] {
+        if let items = value?.arrayValue { return items.compactMap(\.stringValue).flatMap { formulas(in: $0) } }
+        return formulas(in: value?.stringValue ?? "")
+    }
+
+    /// The first formula in text for the panel or the page that the app's typesetter can't set, which would show as typed
+    /// TeX; nil when it can set them all.
+    static func unsettable(in text: String) -> String? {
+        guard let font = textFontForCheck else { return nil }
+        return MathRun.find(in: text as NSString)
+            .first { !$0.isEscape && MathFormula($0.source, size: 18, display: $0.display, textFont: font) == nil }?.source
+    }
+
+    /// The font formulas are checked beside. Nil when the math font is missing, since then nothing can be set and no
+    /// rewrite would help.
+    private static let textFontForCheck: CTFont? = {
+        let font = CTFontCreateUIFontForLanguage(.system, 18, nil)
+        return font.flatMap { MathFormula("x", size: 18, display: false, textFont: $0) == nil ? nil : $0 }
+    }()
+
+    /// The TeX the model sent in `latex`, item by item, for the repair log.
+    static func sentTeX(_ value: JSONValue?) -> [String] {
+        value?.arrayValue?.compactMap(\.stringValue) ?? value?.stringValue.map { [$0] } ?? []
+    }
+
+    /// A refusal when TeX for the panel or the page can't be set, so the model writes it again. It refuses only once in a
+    /// row for each tool: if the second try can't be set either, it goes through, shown as typed, rather than looping.
+    private func checkTeX(_ text: String, tool: Tool) -> JSONValue? {
+        let formula = Self.unsettable(in: text)
+        switch teXGate.verdict(unsettable: formula, tool: tool.rawValue) {
+        case .show: return nil
+        case .showAsTyped:
+            TutorLog.write("\(tool.rawValue) TeX still can't be set, shown as typed: \(formula ?? "")")
+            return nil
+        case .refuse:
+            TutorLog.write("Refused \(tool.rawValue): can't typeset \(formula ?? "")")
+            return Self.unsettableReply(formula ?? "", tool: tool.rawValue)
+        }
+    }
+
+    /// What a tool returns when its TeX can't be set, so the model writes it again.
+    static func unsettableReply(_ formula: String, tool: String) -> JSONValue {
+        .object(["error": .string("Nothing was shown: the app can't typeset \(formula). Look for a line break typed as \\n (give each formula as its own item instead), unbalanced braces, \\left without \\right, or a command outside standard LaTeX maths. Then call \(tool) again with all of it, without mentioning this to the user.")])
+    }
+
+    /// TeX commands that start with `n`, which a `\n` meant as a line break must not be mistaken for.
+    static let commandsStartingWithN: Set<String> = [
+        "n", "nabla", "natural", "ncong", "ne", "nearrow", "neg", "neq", "newline", "nexists", "ngeq", "ngeqslant", "ngtr",
+        "ni", "nleftarrow", "nLeftarrow", "nleftrightarrow", "nLeftrightarrow", "nleq", "nleqslant", "nless", "nmid",
+        "noindent", "nolimits", "nonumber", "normalsize", "not", "notag", "notin", "nparallel", "nprec", "npreceq",
+        "nrightarrow", "nRightarrow", "nshortmid", "nsim", "nsubseteq", "nsucc", "nsucceq", "nsupseteq", "ntriangleleft",
+        "ntriangleright", "nu", "nvdash", "nVdash", "nwarrow",
+    ]
+
+    /// TeX with each `\n` the model typed for a line break, as two characters because it escaped its JSON twice, made a
+    /// real line break. A `\n` that starts a command such as `\nabla` or `\neq` stays, and so does `\\n`, a row break
+    /// before an n. `\n` alone isn't a command, so `\n\text{…}` breaks too.
+    static func unescapedNewlines(_ tex: String) -> String {
+        let characters = Array(tex)
+        var result = "", index = 0
+        while index < characters.count {
+            let character = characters[index]
+            guard character == "\\", index + 1 < characters.count else {
+                result.append(character)
+                index += 1
+                continue
+            }
+            let next = characters[index + 1]
+            if next == "n" {
+                var end = index + 1
+                while end < characters.count, characters[end].isASCII, characters[end].isLetter { end += 1 }
+                let name = String(characters[(index + 1)..<end])
+                if name != "n", commandsStartingWithN.contains(name) {
+                    result += "\\" + name
+                } else {
+                    result += "\n" + name.dropFirst()
+                }
+                index = end
+                continue
+            }
+            result.append(character)
+            result.append(next)
+            index += 2
+        }
+        return result
     }
 
     /// What show_math puts in the panel: its words, then its formulas set by the app. Nil when it sent neither.
     /// `repaired` says the words' own formulas needed mending, for the log.
     static func panelTeX(latex: String, text: String) -> (text: String, repaired: Bool)? {
+        panelTeX(formulas: formulas(in: latex), text: text)
+    }
+
+    static func panelTeX(formulas: [String], text: String) -> (text: String, repaired: Bool)? {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let maths = displayed(latex)
+        let maths = displayed(formulas)
         guard !words.isEmpty || !maths.isEmpty else { return nil }
         let mended = words.isEmpty ? "" : delimited(words)
         let repaired = !words.isEmpty && mended != words && words.contains("$")
@@ -2138,11 +2342,13 @@ final class TutorSession: AudioSessionUser {
                                          "x2": number("End x, 0 to 1000."), "y2": number("End y, 0 to 1000.")]
         return [
             declare(.look, "Get a fresh picture of the part of the page the student is looking at. Call it before talking about the page if it may have changed."),
-            declare(.show, "Show maths in your panel for the user to read; this does not touch the page. Put the formulas in latex, bare TeX with no dollar signs: the app sets each line as a displayed equation. Put any words in text.",
-                    ["latex": .object(["type": .string("STRING"), "description": .string("The formulas in TeX, without dollar signs, \\[ or \\(: one step per line, the final result last, or one \\begin{aligned} … \\end{aligned} block for aligned steps.")]),
+            declare(.show, "Show maths in your panel for the user to read; this does not touch the page. Put the formulas in latex, a list of bare TeX with no dollar signs: the app sets each item as a displayed equation. Put any words in text.",
+                    ["latex": .object(["type": .string("ARRAY"), "items": .object(["type": .string("STRING")]),
+                                       "description": .string("The formulas in TeX, one per item, without dollar signs, \\[ or \\(: one step per item, the final result last, or one \\begin{aligned} … \\end{aligned} block as a single item for aligned steps.")]),
                      "text": .object(["type": .string("STRING"), "description": .string("Optional. A sentence or two of words shown above the formulas; a symbol in it may go between single dollar signs, like $m$. The user reads it: don't also say it aloud.")])]),
             declare(.writeMath, "Write a formula on the page in red, only when the user asks for it on the page. Placed on free space below, to the right of, or continuing the user's writing, never over it. Returns the mark's id and where it went.",
-                    ["latex": .object(["type": .string("STRING"), "description": .string("The formula in TeX, without dollar signs.")]),
+                    ["latex": .object(["type": .string("ARRAY"), "items": .object(["type": .string("STRING")]),
+                                       "description": .string("The formula in TeX, without dollar signs, as the one item; several items only for several lines.")]),
                      "place": place,
                      "x": number("Optional. With place at: the left edge. Otherwise a point on the writing it is about. 0 to 1000 across the picture."),
                      "y": number("Optional. With place at: the top edge. Otherwise a point on the writing it is about. 0 to 1000 down the picture."),
@@ -2273,7 +2479,9 @@ final class TutorSession: AudioSessionUser {
     the result in words and don't show it again with show_math. Definitions from earlier calls carry over. If Maxima \
     gives an error, fix the code and try again; never give a result Maxima didn't give. For a plot in the panel use \
     ax_draw2d(explicit(f(x), x, a, b)); for a graph on the page the user keeps, use plot_graph. Use Maxima for what \
-    something equals, and lean_check for whether a statement is true.
+    something equals, and lean_check for whether a statement is true. To show formulas that are known rather than \
+    worked out, such as a law, a definition or an equation in another notation, use show_math with LaTeX, never Maxima \
+    strings.
     """
 
     /// Added while a prover is available as well.
@@ -2337,8 +2545,8 @@ final class TutorSession: AudioSessionUser {
     count as context.
 
     Your panel: the user reads you in a panel beside the page. Put every result, formula and derivation there with show_math. Its \
-    latex takes bare TeX, never with dollar signs: one step per line, the final result last, or one \\begin{aligned} … \\end{aligned} \
-    block for aligned steps; the app sets it. Words go in its text. Never read a long formula aloud; say briefly what you found and show it.
+    latex takes a list of bare TeX formulas, never with dollar signs: one step per item, the final result last, or one \\begin{aligned} … \\end{aligned} \
+    block as a single item for aligned steps; the app sets each. Never put \\n in a formula. Words go in its text. Never read a long formula aloud; say briefly what you found and show it.
 
     The page: write or draw on the page only when the user asks for it there. "In the note", "on the page", "write it \
     down", "write it out" and the like all mean the page: then use write_text or write_math instead of show_math, not as \
@@ -2383,5 +2591,22 @@ enum AVAudioApplicationPermission {
         await withCheckedContinuation { done in
             AVAudioApplication.requestRecordPermission { done.resume(returning: $0) }
         }
+    }
+}
+
+/// Sends TeX the app can't set back to the model once in a row per tool. If the second try can't be set either it goes
+/// through, shown as typed, so a formula the typesetter doesn't support can't loop the conversation.
+struct TeXGate {
+    enum Verdict: Equatable { case show, showAsTyped, refuse }
+    private var refused: Set<String> = []
+
+    mutating func verdict(unsettable formula: String?, tool: String) -> Verdict {
+        guard formula != nil else {
+            refused.remove(tool)
+            return .show
+        }
+        if refused.remove(tool) != nil { return .showAsTyped }
+        refused.insert(tool)
+        return .refuse
     }
 }

@@ -5,7 +5,9 @@ import Foundation
 final class GeminiLiveClient: LiveVoiceClient {
     /// Gemini answers as soon as the user stops; the app can't read the turn first.
     let steersTurns = false
-    func replyToTurn(steering: String?) {}
+    var heldTurn: Int { 0 }
+    func replyToTurn(steering: String?, turn: Int) {}
+    func microphoneMuted() {}
     func notify(_ text: String) { sendText(text) }
 
     typealias Call = LiveVoiceCall

@@ -149,6 +149,60 @@ final class TeXLayoutTests: XCTestCase {
         XCTAssertFalse(TutorSession.hasDelimiters("\\begin{pmatrix} 1 \\\\[2pt] 0 \\end{pmatrix}"))
     }
 
+    /// Line breaks typed as `\n`, from JSON escaped twice, split the formulas; commands such as `\nabla` and `\neq` stay.
+    func testTypedLineBreaksSplitTheFormulas() {
+        let sent = "\\gamma = \\frac{1}{\\sqrt{1 - v^2/c^2}}\\nt' = \\gamma \\left(t - \\frac{v x}{c^2}\\right)\\nx' = \\gamma (x - v t)"
+            + "\\ny' = y\\n\\text{Galilean limit }(v \\ll c):\\quad t' = t"
+        XCTAssertEqual(TutorSession.displayed(sent).components(separatedBy: "\n"), [
+            "$$\\gamma = \\frac{1}{\\sqrt{1 - v^2/c^2}}$$",
+            "$$t' = \\gamma \\left(t - \\frac{v x}{c^2}\\right)$$",
+            "$$x' = \\gamma (x - v t)$$",
+            "$$y' = y$$",
+            "$$\\text{Galilean limit }(v \\ll c):\\quad t' = t$$",
+        ])
+        let kept = #"\nabla \cdot E = \rho, \; a \neq b, \; \nu \notin S, \; \begin{pmatrix} 1 \\n \end{pmatrix}"#
+        XCTAssertEqual(TutorSession.unescapedNewlines(kept), kept)
+        for line in TutorSession.displayed(sent).components(separatedBy: "\n") {
+            let source = String(line.dropFirst(2).dropLast(2))
+            XCTAssertNotNil(MathFormula(source, size: 18, display: true, textFont: UIFont.systemFont(ofSize: 18)), source)
+        }
+    }
+
+    /// show_math and write_math take a list, one formula per item; a single string still works, split by line.
+    func testFormulasComeAsAList() throws {
+        let list = try JSONValue.parse(Data(#"["\\gamma = \\frac{1}{\\sqrt{1 - v^2/c^2}}", "$x' = \\gamma (x - v t)$", "  ", "y' = y\nz' = z"]"#.utf8))
+        XCTAssertEqual(TutorSession.formulas(from: list), ["\\gamma = \\frac{1}{\\sqrt{1 - v^2/c^2}}", "x' = \\gamma (x - v t)", "y' = y", "z' = z"])
+        XCTAssertEqual(TutorSession.formulas(from: .string("a = 1\nb = 2")), ["a = 1", "b = 2"])
+        let aligned = "\\begin{aligned}\na &= 1 \\\\\nb &= 2\n\\end{aligned}"
+        XCTAssertEqual(TutorSession.formulas(from: .array([.string(aligned), .string("c = 3")])),
+                       ["\\begin{aligned} a &= 1 \\\\ b &= 2 \\end{aligned}", "c = 3"])
+        XCTAssertEqual(TutorSession.formulas(from: nil), [])
+        XCTAssertEqual(TutorSession.panelTeX(formulas: ["E = mc^2", "p = mv"], text: "")?.text, "$$E = mc^2$$\n$$p = mv$$")
+    }
+
+    /// TeX the typesetter can't set is caught before it is shown, so the model can write it again.
+    func testUnsettableTeXIsCaught() {
+        XCTAssertNil(TutorSession.unsettable(in: "$$E = mc^2$$\nwith $m$ the mass, costing \\$5"))
+        XCTAssertNil(TutorSession.unsettable(in: TutorSession.displayed(["\\frac{a}{b}", "\\left(x\\right)", "\\begin{aligned} a &= 1 \\\\ b &= 2 \\end{aligned}"])))
+        XCTAssertEqual(TutorSession.unsettable(in: "$$x = 1$$\n$$\\frac{1}{$$"), "\\frac{1}{")
+        XCTAssertEqual(TutorSession.unsettable(in: "Here $\\left( x$ is odd."), "\\left( x")
+        let reply = TutorSession.unsettableReply("\\frac{1}{", tool: "show_math")["error"]?.stringValue ?? ""
+        XCTAssertTrue(reply.contains("\\frac{1}{") && reply.contains("call show_math again") && reply.contains("Nothing was shown") && reply.contains("without mentioning this"))
+    }
+
+    /// A tool's unsettable TeX goes back once; a second unsettable try in a row is shown as typed rather than looping.
+    func testTheTeXGateRefusesOnceInARow() {
+        var gate = TeXGate()
+        XCTAssertEqual(gate.verdict(unsettable: "\\x{", tool: "show_math"), .refuse)
+        XCTAssertEqual(gate.verdict(unsettable: "\\y{", tool: "write_math"), .refuse)
+        XCTAssertEqual(gate.verdict(unsettable: "\\x{", tool: "show_math"), .showAsTyped)
+        XCTAssertEqual(gate.verdict(unsettable: "\\x{", tool: "show_math"), .refuse)
+        XCTAssertEqual(gate.verdict(unsettable: nil, tool: "show_math"), .show)
+        XCTAssertEqual(gate.verdict(unsettable: "\\x{", tool: "show_math"), .refuse)
+        XCTAssertEqual(gate.verdict(unsettable: nil, tool: "write_math"), .show)
+        XCTAssertEqual(gate.verdict(unsettable: "\\y{", tool: "write_math"), .refuse)
+    }
+
     /// An `aligned` block sent with only one of its `$$` is set as a formula, not shown as typed.
     func testAnEnvironmentWithAMissingDelimiterIsSet() {
         let body = "\\begin{aligned}\n\\Sigma &= \\int_0^\\Lambda k\\,dk \\\\\n&= \\frac{\\Lambda^2}{2}\n\\end{aligned}"

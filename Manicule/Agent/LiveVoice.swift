@@ -41,8 +41,14 @@ protocol LiveVoiceClient: AnyObject {
     func sendToolResponses(_ responses: [(id: String, name: String, response: JSONValue)])
     /// Whether the app hears what the user said before the model answers, and so can steer each turn.
     var steersTurns: Bool { get }
-    /// Lets the model answer the turn the user just finished, with an extra direction for that turn only.
-    func replyToTurn(steering: String?)
+    /// The number of the turn being held for steering, counted from the session's start; the app passes it back to
+    /// `replyToTurn`, so a late answer can't release a later turn.
+    var heldTurn: Int { get }
+    /// Lets the model answer held turn `turn`, with an extra direction for that turn only. Nothing happens if that turn
+    /// is no longer the one held.
+    func replyToTurn(steering: String?, turn: Int)
+    /// The user muted the microphone. A turn they were in the middle of ends there, so it still gets its answer.
+    func microphoneMuted()
     /// News from the app that the model should act on now, such as work finishing in the background. Unlike `sendText`
     /// it isn't the user speaking, and it joins a turn the app is holding rather than starting a reply of its own.
     func notify(_ text: String)
@@ -180,9 +186,13 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
     private let holdsReplies: Bool
     /// The user stopped speaking and the app hasn't yet asked for the reply.
     private var turnWaiting = false
+    /// The held turn's number; each end of speech starts a new one.
+    private(set) var heldTurn = 0
+    /// Whether the server heard the user start speaking and not yet stop.
+    private var userSpeaking = false
     private var turnFallback: Task<Void, Never>?
     /// How long to wait for the transcript before answering without it.
-    nonisolated static let transcriptWait: Duration = .milliseconds(2500)
+    nonisolated static let transcriptWait: Duration = .milliseconds(3500)
 
     var steersTurns: Bool { holdsReplies }
 
@@ -307,8 +317,11 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
         if !turnWaiting { askForReply() }
     }
 
-    func replyToTurn(steering: String?) {
-        guard holdsReplies, turnWaiting else { return }
+    func replyToTurn(steering: String?, turn: Int) {
+        guard holdsReplies, turnWaiting, turn == heldTurn else {
+            if holdsReplies { TutorLog.write("A steer for turn \(turn) came after it was over; turn \(heldTurn) is \(turnWaiting ? "held" : "not held").") }
+            return
+        }
         turnWaiting = false
         turnFallback?.cancel()
         if let steering {
@@ -317,6 +330,31 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
                                            "content": .array([.object(["type": .string("input_text"), "text": .string(steering)])])])]))
         }
         askForReply()
+    }
+
+    /// The reply waits for the transcript, so the app can steer it; if none comes in time, it goes ahead anyway.
+    private func holdTurn() {
+        guard holdsReplies else { return }
+        heldTurn += 1
+        turnWaiting = true
+        turnFallback?.cancel()
+        let turn = heldTurn
+        turnFallback = Task { [weak self] in
+            try? await Task.sleep(for: Self.transcriptWait)
+            guard !Task.isCancelled, let self, self.turnWaiting, self.heldTurn == turn else { return }
+            TutorLog.write("No steer came in time; answering without it.")
+            self.replyToTurn(steering: nil, turn: turn)
+        }
+    }
+
+    func microphoneMuted() {
+        // The server can't hear silence that is never sent, so it would wait for the end of this turn for ever.
+        guard userSpeaking else { return }
+        userSpeaking = false
+        send(.object(["type": .string("input_audio_buffer.commit")]))
+        onEvent?(.heard(false))
+        holdTurn()
+        TutorLog.write("Muted while speaking: the turn ends there.")
     }
 
     private func askForReply() {
@@ -401,6 +439,7 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
         case "conversation.item.input_audio_transcription.completed":
             if let text = event["transcript"]?.stringValue, !text.isEmpty { onEvent?(.studentSaid(text)) }
         case "input_audio_buffer.speech_started":
+            userSpeaking = true
             onEvent?(.heard(true))
             if turnWaiting {
                 // They carried on speaking: the reply waits for the end of this, with what came before.
@@ -413,18 +452,9 @@ final class OpenAIRealtimeClient: LiveVoiceClient {
                 onEvent?(.interrupted)
             }
         case "input_audio_buffer.speech_stopped":
+            userSpeaking = false
             onEvent?(.heard(false))
-            if holdsReplies {
-                // The reply waits for the transcript, so the app can steer it; if none comes, it goes ahead anyway.
-                turnWaiting = true
-                turnFallback?.cancel()
-                turnFallback = Task { [weak self] in
-                    try? await Task.sleep(for: Self.transcriptWait)
-                    guard !Task.isCancelled, let self, self.turnWaiting else { return }
-                    TutorLog.write("No transcript came; answering without it.")
-                    self.replyToTurn(steering: nil)
-                }
-            }
+            holdTurn()
         case "response.function_call_arguments.done":
             guard let name = event["name"]?.stringValue, let id = event["call_id"]?.stringValue else { break }
             let args = event["arguments"]?.stringValue.flatMap { try? JSONDecoder().decode(JSONValue.self, from: Data($0.utf8)) }?.objectValue ?? [:]

@@ -290,12 +290,12 @@ Telling the voice model to hand proofs on wasn't enough. It spoke proofs from me
 
 1. The session turns off the server's automatic reply (`turn_detection.create_response: false`). When the user stops
    speaking, `OpenAIRealtimeClient` holds the turn.
-2. When the turn's transcript arrives, `TutorSession.steerTurn` reads it. `asksForProof` matches "prove", "proof",
-   "show that", "why is …", "explain why", "understand the proof" and similar.
+2. When the turn's transcript arrives, `TutorSession.steerTurn` has the turn classifier sort it (see "Sorting each
+   turn" below), with keyword matching as the fallback.
 3. On a match, the app starts the prover itself, with the user's words and the recent conversation, and adds a system
    note to that turn: give the key idea only, and the checked proof is on its way. If the prover is waiting on a
    question, the note says this turn may be the answer.
-4. Then the app asks for the reply. If no transcript arrives within 2.5 s, the reply goes ahead without steering.
+4. Then the app asks for the reply. If no transcript and verdict arrive within 3.5 s, the reply goes ahead without steering.
 
 News from a prover the app started (done, a question, failure) reaches the voice through `notify`. It sends a system
 note in plain words ("the prover has finished… say its idea now"). If the user's turn is being held at that moment, the
@@ -303,12 +303,23 @@ note joins it, so one reply covers both. If the voice is mid-reply, the note wai
 
 Gemini Live answers as soon as the user stops, so it gets no steering. It relies on the instructions and the gate.
 
-### Steering calculations
+### Sorting each turn
 
-The same per-turn steering catches requests to work something out: `asksForCalculation` matches "integral",
-"differentiate", "solve", "factorise", "simplify", "limit of", "calculate", "work out", "what is 17…" and similar. The
-turn's system note tells the voice to compute it with `maxima_evaluate` before answering, and to give Maxima's result,
-not one from memory. A proof request takes precedence. On Gemini, the instructions say the same.
+Which turns count as proof or calculation requests is decided by a small, fast model, `TurnClassifier`
+(`gpt-5.4-nano` by default, set with `defaults write com.freyphilipp.Manicule tutor.classifier.model <name>`). It reads
+the user's latest turn with the few before it and answers proof, calculation or other. So "multiply out x plus y to
+the tenth", or "now do it for 12" after a calculation, reach Maxima however they're phrased. It runs while the reply is
+held, with the least reasoning the model allows, and gives up after 2 s. The transcript usually arrives in about 0.5 s,
+and the reply goes ahead unsteered 3.5 s after the user stops speaking. A debug build launched with
+`-classifierBenchmark` classifies four sample turns with each candidate model and logs the scores. On the last run all
+four candidates got 4/4. gpt-5.4-nano answered in 0.60–0.82 s, gpt-4o-mini in 0.55–0.78 s, gpt-4.1-mini in 0.52–1.12 s
+and gpt-5-nano in 0.96–2.76 s. So with gpt-5.4-nano a steered turn waits about 1.3 s.
+
+When it can't answer in time, or is refused, the keyword lists decide instead: `asksForProof` ("prove", "show that",
+"why is…") and `asksForCalculation` ("integral", "solve", "expansion", "work out", "what is 17…"). The log records each
+turn's kind, what decided it and how long it took. A calculation gets a system note telling the voice to compute it with
+`maxima_evaluate` before answering, never from memory. Neither way stops a voice that ignores the note; the
+instructions say the same, and on Gemini they act alone.
 
 ## Computing with Maxima
 
@@ -366,7 +377,8 @@ A derivation or a calculation passes. The gate can't stop speech, which is why s
 | `Agent/LeanService.swift` | `SigV4`, `LeanClient`, search, result types, `LeanError`, name suggestions, `LeanSettings` |
 | `Agent/LeanProver.swift` | `LeanProver` (the harness: loop, tools, plan, edits, probe, review, budget, final check), `LeanProof` |
 | `Agent/LeanProofCard.swift` | The proof card |
-| `Agent/MaximaCard.swift` | The Maxima card, its plot, and the TeX conversion |
+| `Agent/MaximaCard.swift` | The Maxima card, its plot, the TeX conversion and line breaking |
+| `Agent/TurnClassifier.swift` | Sorts each held turn into proof, calculation or other |
 | `Agent/LeanSettingsSection.swift` | Settings › Lean |
 | `Agent/TutorSession.swift` | The four tools, steering, the gate, progress lines, prover news, instructions |
 | `Agent/LiveVoice.swift` | Held replies, `replyToTurn`, `notify`, `HeldAudio` |
