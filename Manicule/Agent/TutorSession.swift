@@ -24,6 +24,8 @@ final class TutorSession: AudioSessionUser {
         /// A proof Lean checked, which the panel shows as an outline; `text` holds it in full for transcripts.
         var proof: LeanProof?
         var claim = ""
+        /// A calculation Maxima did, which the panel shows as a card; `text` holds it in plain text for transcripts.
+        var computed: MaximaShown?
     }
 
     /// The part of a page the tutor was last shown, in page points. Its tools place marks in this picture's terms.
@@ -144,6 +146,10 @@ final class TutorSession: AudioSessionUser {
     @ObservationIgnored private var checksInLean = false
     /// Whether this connection has prove_in_lean: Lean is set up and there is an OpenAI key for the prover.
     @ObservationIgnored private var provesInLean = false
+    /// This session's Maxima notebook: the cells that ran cleanly, sent again with each new one so definitions carry over.
+    /// The service keeps recent runs, so only the new cell is worked out.
+    @ObservationIgnored private var maximaCells: [(id: String, code: String)] = []
+    @ObservationIgnored private var maximaCount = 0
     /// A proof the prover is working on and has paused to ask the user about, carried on by answer_prover.
     @ObservationIgnored private var prover: LeanProver?
     @ObservationIgnored private var proverClaim = ""
@@ -901,6 +907,72 @@ final class TutorSession: AudioSessionUser {
         }
     }
 
+    /// Runs maxima_evaluate with this session's earlier cells. A result goes in the panel as a card and is kept in the
+    /// notebook; a cell that fails is dropped, so the notebook only holds what ran.
+    private func computeInMaxima(_ code: String, fresh: Bool) async -> JSONValue {
+        guard let lean = LeanSettings.client() else {
+            return .object(["error": .string("Maxima isn't set up. Say you can't compute it now; don't give a result from memory.")])
+        }
+        if fresh { maximaCells = [] }
+        maximaCount += 1
+        let cell = (id: "c\(maximaCount)", code: code)
+        let cells = Self.notebook(maximaCells + [cell])
+        let started = Date.now
+        TutorLog.write("Computing in Maxima: \(TutorLog.quote(code, limit: 200))")
+        show(notice: String(localized: "Computing in Maxima"))
+        do {
+            let result = try await lean.evaluate(cells)
+            TutorLog.write("Maxima answered in \(String(format: "%.1f", Date.now.timeIntervalSince(started))) s: \(result.ok ? TutorLog.quote(result.text, limit: 200) : "error in \(result.id): \(result.error ?? "")")")
+            guard result.ok, result.id == cell.id else {
+                // An earlier cell that fails now, after a change on the server, goes with everything after it.
+                maximaCells = Array(cells.prefix { $0.id != result.id && $0.id != cell.id })
+                append(String(localized: "Maxima couldn't compute that."), by: .note)
+                return .object(["computed": .bool(false), "error": .string(result.error ?? "Maxima stopped without saying why."),
+                                "next": .string("Fix the Maxima and call maxima_evaluate again. Don't give a result Maxima didn't give.")])
+            }
+            maximaCells = cells
+            let shown = MaximaShown(code: code, result: result)
+            lines.append(Line(speaker: .shown, text: shown.transcript, time: .now, computed: shown))
+            return Self.maximaReply(result, shown: shown)
+        } catch LeanError.service(let why, state: nil) {
+            // The service refused the code itself, such as a blocked function: the voice can rewrite it.
+            TutorLog.write("Maxima refused the code: \(why)")
+            maximaCells = Array(cells.dropLast())
+            return .object(["computed": .bool(false), "error": .string(why),
+                            "next": .string("The server refused that code. Rewrite it without what it refused and call maxima_evaluate again. Don't give a result Maxima didn't give.")])
+        } catch {
+            TutorLog.write("Maxima failed after \(Int(Date.now.timeIntervalSince(started))) s: \(error.localizedDescription)")
+            append(String(localized: "Couldn't compute in Maxima: \(error.localizedDescription)"), by: .note)
+            return .object(["error": .string("Maxima couldn't run: \(error.localizedDescription) Say you couldn't compute it; don't give a result from memory.")])
+        }
+    }
+
+    /// The cells to send: the newest, within the service's limits of 200 cells and 64 KB.
+    nonisolated static func notebook(_ cells: [(id: String, code: String)]) -> [(id: String, code: String)] {
+        var kept: [(id: String, code: String)] = [], size = 0
+        for cell in cells.reversed() {
+            size += cell.code.utf8.count
+            guard kept.count < 200, size <= 60_000 || kept.isEmpty else { break }
+            kept.insert(cell, at: 0)
+        }
+        return kept
+    }
+
+    /// What the voice hears back from a calculation that worked.
+    nonisolated static func maximaReply(_ result: MaximaResult, shown: MaximaShown) -> JSONValue {
+        var reply: [String: JSONValue] = ["computed": .bool(true), "result": .string(result.text),
+                                          "shown": .string("The panel shows the calculation and its result. Say the result in words; don't show it again.")]
+        if let latex = result.latex { reply["latex"] = .string(latex) }
+        if let output = shown.output { reply["printed"] = .string(output) }
+        if result.plot != nil, shown.plot == nil {
+            reply["plot"] = .string("This plot can't be shown in the panel. For a plot in the panel use ax_draw2d, such as ax_draw2d(explicit(sin(x), x, -%pi, %pi)); for a graph on the page, use plot_graph.")
+        } else if shown.plot != nil {
+            reply["plot"] = .string("The plot is in the panel.")
+        }
+        if let plotError = result.plotError { reply["plot_error"] = .string(plotError) }
+        return .object(reply)
+    }
+
     /// Runs lean_check. A clean result goes in the panel with the claim and the code; anything else gets a note, so the
     /// panel never shows a check that didn't pass.
     private func checkInLean(_ code: String, claim: String) async -> JSONValue {
@@ -1010,6 +1082,9 @@ final class TutorSession: AudioSessionUser {
             TutorLog.write("A request for a proof: the app hands it to the prover.")
             steering = Self.proofSteering
             startProver(for: said)
+        } else if checksInLean, Self.asksForCalculation(said) {
+            TutorLog.write("A request for a calculation: the voice is told to compute it in Maxima.")
+            steering = Self.calculationSteering
         }
         client?.replyToTurn(steering: steering)
     }
@@ -1020,6 +1095,35 @@ final class TutorSession: AudioSessionUser {
     that the checked proof is on its way. Don't state or explain the proof's steps, don't call prove_in_lean, and don't \
     show it with show_math. You'll be told when the prover finishes or asks something.
     """
+
+    #if DEBUG
+    /// Results as the service gave them, for the demo panel.
+    static let demoMaxima: [(String, String)] = [
+        ("integrate(exp(-x^2), x);", #"{"id":"c1","ok":true,"text":"(sqrt(%pi)*erf(x))/2","latex":"{{\\sqrt{\\pi}\\,\\mathrm{erf}\\left(x\\right)}\\over{2}}"}"#),
+        ("matrix([1,2],[3,4]);", #"{"id":"c2","ok":true,"text":"matrix([1,2],[3,4])","latex":"\\ifx\\endpmatrix\\undefined\\pmatrix{\\else\\begin{pmatrix}\\fi 1&2\\cr 3&4\\cr \\ifx\\endpmatrix\\undefined}\\else\\end{pmatrix}\\fi "}"#),
+        ("ax_draw2d(explicit(sin(x), x, -%pi, %pi), explicit(cos(x), x, -%pi, %pi));",
+         #"{"id":"c3","ok":true,"text":"","plot":{"plotly":{"data":[{"mode":"lines","name":"sin(x)","x":[\#((0...40).map { String(-Double.pi + Double($0) * Double.pi / 20) }.joined(separator: ","))],"y":[\#((0...40).map { String(sin(-Double.pi + Double($0) * Double.pi / 20)) }.joined(separator: ","))]},{"mode":"lines","name":"cos(x)","x":[\#((0...40).map { String(-Double.pi + Double($0) * Double.pi / 20) }.joined(separator: ","))],"y":[\#((0...40).map { String(cos(-Double.pi + Double($0) * Double.pi / 20)) }.joined(separator: ","))]}],"layout":{"xaxis":{"title":{"text":"x"}}}}}}"#),
+    ]
+    #endif
+
+    static let calculationSteering = """
+    The user wants something worked out. Compute it with maxima_evaluate in this reply, before giving any answer, and give \
+    the result Maxima returns: the panel shows it. Don't work it out yourself or from memory, even if it looks easy. Say \
+    a few words first, like "let me work that out". If Maxima can't do it, say so.
+    """
+
+    /// Whether the user is asking for something to be worked out: an integral, a derivative, a solution, a value.
+    nonisolated static func asksForCalculation(_ said: String) -> Bool {
+        let patterns = [
+            #"\bintegra(l|ls|te|tes|ted|ting|tion)\b"#, #"\bantiderivative\b"#, #"\bderivatives?\b"#, #"\bdifferentiat(e|es|ed|ing)\b"#,
+            #"\bsolv(e|es|ed|ing)\b"#, #"\broots? of\b"#, #"\bfactori[sz](e|es|ed|ing)\b"#, #"\bfactor (this|that|it|the)\b"#,
+            #"\bsimplif(y|ies|ied|ying)\b"#, #"\bexpand\b"#, #"\blimits? of\b"#, #"\bsum of\b"#, #"\bseries\b"#,
+            #"\b(taylor|maclaurin)\b"#, #"\beigen(value|vector)s?\b"#, #"\bdeterminant\b"#, #"\binverse of\b"#,
+            #"\b(calculate|compute|evaluate|work out)\b"#, #"\bwhat('s| is) [-\d(√]"#, #"\bhow much is\b"#,
+        ]
+        let lower = said.lowercased()
+        return patterns.contains { lower.range(of: $0, options: .regularExpression) != nil }
+    }
 
     /// Whether the user is asking for a proof, or to understand or see why something holds.
     nonisolated static func asksForProof(_ said: String) -> Bool {
@@ -1185,6 +1289,10 @@ final class TutorSession: AudioSessionUser {
             guard let answer = args["answer"]?.stringValue, !answer.isEmpty else { return Self.badArguments }
             return await answerProver(answer)
         }
+        if tool == .maxima {
+            guard let code = args["code"]?.stringValue, !code.isEmpty else { return Self.badArguments }
+            return await computeInMaxima(code, fresh: args["fresh"]?.boolValue ?? false)
+        }
         if tool == .leanCheck {
             guard let code = args["code"]?.stringValue, !code.isEmpty else { return Self.badArguments }
             return await checkInLean(code, claim: args["claim"]?.stringValue ?? "")
@@ -1229,7 +1337,7 @@ final class TutorSession: AudioSessionUser {
         }
         let shape: AgentMark.Shape?
         switch tool {
-        case .look, .thinkHard, .plot, .leanCheck, .proveInLean, .answerProver, .showProofStep:
+        case .look, .thinkHard, .plot, .leanCheck, .proveInLean, .answerProver, .showProofStep, .maxima:
             shape = nil
         case .show:
             shape = nil
@@ -1345,6 +1453,13 @@ final class TutorSession: AudioSessionUser {
             append("Want it written under your line?", by: .tutor)
             // As sent in a real session: an aligned block between single dollar signs, over several lines.
             append(Self.delimited("$\\begin{aligned}\nx + y &= 10 \\\\\n5x - 3y &= 5 \\\\\n8x &= 35 \\\\\nx &= \\frac{35}{8} \\\\\ny &= \\frac{45}{8}\n\\end{aligned}$"), by: .shown)
+            append("What's the integral of e to the minus x squared?", by: .student)
+            for (code, json) in Self.demoMaxima {
+                if let result = (try? JSONValue.parse(Data(json.utf8))).flatMap(MaximaResult.init) {
+                    let shown = MaximaShown(code: code, result: result)
+                    lines.append(Line(speaker: .shown, text: shown.transcript, time: .now, computed: shown))
+                }
+            }
             append("Prove that the square root of 2 is irrational.", by: .student)
             lines.append(Line(speaker: .shown, text: Self.provenText(claim: "$\\sqrt 2$ is irrational", proof: Self.demoProof), time: .now,
                               proof: Self.demoProof, claim: "$\\sqrt 2$ is irrational"))
@@ -1950,6 +2065,7 @@ final class TutorSession: AudioSessionUser {
         case proveInLean = "prove_in_lean"
         case answerProver = "answer_prover"
         case showProofStep = "show_proof_step"
+        case maxima = "maxima_evaluate"
 
         var spoken: String {
             switch self {
@@ -1973,6 +2089,7 @@ final class TutorSession: AudioSessionUser {
             case .proveInLean: "worked out a proof in Lean"
             case .answerProver: "answered the prover"
             case .showProofStep: "showed a step of the proof"
+            case .maxima: "computed it in Maxima"
             }
         }
     }
@@ -2110,6 +2227,10 @@ final class TutorSession: AudioSessionUser {
                     ["code": .object(["type": .string("STRING"), "description": .string("Lean 4 code: one or more example or theorem declarations stating the claim exactly as the user means it, each with its proof. Mathlib is already imported.")]),
                      "claim": .object(["type": .string("STRING"), "description": .string("The claim in a few words or TeX, as the user would read it. It is shown with the result.")])],
                     required: ["code", "claim"]),
+            declare(.maxima, "Compute with Maxima, the computer algebra system, on the user's own server: integrals, derivatives, limits, series, sums, solving equations, simplifying, factorising, expanding, matrices, exact and numerical values. The panel shows the calculation and its result by itself. Definitions from earlier calls in this session carry over.",
+                    ["code": .object(["type": .string("STRING"), "description": .string("Maxima statements, each ending in ; to show its value or $ to hide it, such as integrate(x^2, x, 0, 1); or f(x) := x^3 - x$ diff(f(x), x);. Use %pi, %e and %i. For a plot in the panel, ax_draw2d(explicit(sin(x), x, -%pi, %pi));.")]),
+                     "fresh": .object(["type": .string("BOOLEAN"), "description": .string("Optional. True to forget this session's earlier definitions and start again.")])],
+                    required: ["code"]),
         ] : []) + (provesInLean ? [
             declare(.proveInLean, "Hand a proof to a stronger model that works it out in Lean, step by step, checking every step until Lean accepts the whole proof. Takes a minute or a few; the panel shows its progress. The app shows the checked proof in the panel by itself. You get back whether it was proved, or a question the prover needs the user to answer.",
                     ["claim": .object(["type": .string("STRING"), "description": .string("What to prove, complete and exact, with its hypotheses, as the user means it.")]),
@@ -2128,7 +2249,8 @@ final class TutorSession: AudioSessionUser {
     static func instructions(for style: TutorSettings.Style, thinksHarder: Bool = false, checksInLean: Bool = false,
                              provesInLean: Bool = false) -> String {
         (style == .assistant ? assistantRole : tutorRole) + "\n\n" + commonInstructions + (thinksHarder ? "\n\n" + thinkHarderInstructions : "")
-            + (checksInLean ? "\n\n" + leanInstructions : "") + (checksInLean && provesInLean ? "\n\n" + leanProofInstructions : "")
+            + (checksInLean ? "\n\n" + leanInstructions + "\n\n" + maximaInstructions : "")
+            + (checksInLean && provesInLean ? "\n\n" + leanProofInstructions : "")
     }
 
     /// Added while Settings › Lean has a service.
@@ -2138,6 +2260,20 @@ final class TutorSession: AudioSessionUser {
     arithmetic (by norm_num), or whether a known fact is true (by exact?, which finds it in Mathlib). Say a few words, like \
     "checking that in Lean", and call it in the same turn. Only a reply with checked true means Lean confirmed it. Never \
     say something was checked in Lean without that.
+    """
+
+    /// Added while Settings › Lean has a service, which runs Maxima as well.
+    static let maximaInstructions = """
+    Maxima is available too: maxima_evaluate runs the computer algebra system on the user's own server. Work out every \
+    calculation whose answer matters with it, rather than yourself or from memory: integrals, derivatives, limits, \
+    series, sums, solving equations, simplifying, factorising, expanding, matrices, and exact or numerical values. Say a \
+    few words, like "let me work that out", and call it in the same turn. Write Maxima, such as integrate(x^2, x, 0, 1); \
+    or solve(x^2 - 5*x + 6 = 0, x);, with %pi, %e and %i. Results come back as Maxima leaves them, so simplify one that isn't \
+    simple yet with trigsimp, ratsimp or factor before giving it. The panel shows the calculation and its result by itself: say \
+    the result in words and don't show it again with show_math. Definitions from earlier calls carry over. If Maxima \
+    gives an error, fix the code and try again; never give a result Maxima didn't give. For a plot in the panel use \
+    ax_draw2d(explicit(f(x), x, a, b)); for a graph on the page the user keeps, use plot_graph. Use Maxima for what \
+    something equals, and lean_check for whether a statement is true.
     """
 
     /// Added while a prover is available as well.

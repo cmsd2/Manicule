@@ -472,7 +472,9 @@ struct AssistantPanel: View {
                     .textSelection(.enabled)
             }
         case .shown:
-            if let proof = line.proof {
+            if let computed = line.computed {
+                MaximaCard(shown: computed)
+            } else if let proof = line.proof {
                 LeanProofCard(claim: line.claim, proof: proof)
             } else {
                 TeXText(text: line.text, size: 18)

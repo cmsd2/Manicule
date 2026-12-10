@@ -503,3 +503,45 @@ enum LeanSettings {
         }
     }
 }
+
+// MARK: Maxima
+
+/// What maxima_evaluate gives for the last cell it ran: the cell that failed, when one did.
+struct MaximaResult: Sendable, Equatable {
+    let id: String
+    let ok: Bool
+    /// The value in Maxima's one-line form.
+    let text: String
+    let latex: String?
+    /// What the cells printed, when that differs from the value.
+    let output: String?
+    let error: String?
+    /// {"svg": …} from plot2d or {"plotly": {…}} from ax-plots.
+    let plot: JSONValue?
+    /// Why a plot was left out, such as being over 2 MB.
+    let plotError: String?
+
+    init?(_ value: JSONValue) {
+        guard let id = value["id"]?.stringValue, let ok = value["ok"]?.boolValue else { return nil }
+        self.id = id
+        self.ok = ok
+        text = value["text"]?.stringValue ?? ""
+        latex = value["latex"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        output = value["output"]?.stringValue
+        error = value["error"]?.stringValue
+        plot = value["plot"]
+        plotError = value["plot_error"]?.stringValue
+    }
+}
+
+extension LeanClient {
+    /// Runs Maxima cells on the service, from a fresh Maxima, and gives the last cell's result, or the first that failed.
+    /// The service keeps recent runs, so cells that begin with an earlier call's run only the new ones.
+    func evaluate(_ cells: [(id: String, code: String)]) async throws -> MaximaResult {
+        let arguments: [String: JSONValue] = ["cells": .array(cells.map { .object(["id": .string($0.id), "code": .string($0.code)]) })]
+        guard let result = MaximaResult(try await call("maxima_evaluate", arguments, attempts: 3)) else {
+            throw LeanError.unavailable(String(localized: "Maxima gave an unexpected answer."))
+        }
+        return result
+    }
+}

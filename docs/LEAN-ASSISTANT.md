@@ -1,4 +1,4 @@
-# Checking maths in Lean: how the assistant does it
+# Checking maths in Lean and computing in Maxima: how the assistant does it
 
 Status: built, on the `lean-checking` branch. This describes the design as it works now. `LIVE-AGENT.md` proposes where
 it could go next.
@@ -14,8 +14,12 @@ with manicule-cloud. Two kinds of check reach the user:
   theorem built from them. The app checks the final file again itself. The proof appears as an outline card, and the
   voice walks through it a step at a time.
 
-One rule runs through the design, from testing with real users: the user sees no proof that Lean hasn't checked. The
-voice may name a strategy from memory. It may not state, show or speak a proof's steps unless they came from Lean.
+- **Calculations.** Integrals, derivatives, solutions, simplifications and values come from Maxima, the computer
+  algebra system, on the same server. The panel shows the calculation and its result, typeset, with any plot.
+
+One rule runs through the design, from testing with real users: the user sees no proof that Lean hasn't checked, and no
+result that Maxima didn't compute. The voice may name a strategy from memory. It may not state, show or speak a proof's
+steps unless they came from Lean, or give a calculation's answer unless it came from Maxima.
 
 ## The parts
 
@@ -90,6 +94,7 @@ four tools to the voice's usual ones (`show_math`, page marks, plots and so on):
 | `prove_in_lean` | Hands a claim and an approach to the prover, and waits for it to finish or ask something. |
 | `answer_prover` | Gives the prover the user's answer to its question, and waits again. |
 | `show_proof_step` | Typesets one step of the last checked proof in the panel: its title, explanation and formal statement. |
+| `maxima_evaluate` | Runs Maxima on the user's server and shows the calculation and its result in the panel. |
 
 `prove_in_lean`, `answer_prover` and `show_proof_step` need an OpenAI API key as well, for the prover.
 
@@ -298,6 +303,32 @@ note joins it, so one reply covers both. If the voice is mid-reply, the note wai
 
 Gemini Live answers as soon as the user stops, so it gets no steering. It relies on the instructions and the gate.
 
+### Steering calculations
+
+The same per-turn steering catches requests to work something out: `asksForCalculation` matches "integral",
+"differentiate", "solve", "factorise", "simplify", "limit of", "calculate", "work out", "what is 17…" and similar. The
+turn's system note tells the voice to compute it with `maxima_evaluate` before answering, and to give Maxima's result,
+not one from memory. A proof request takes precedence. On Gemini, the instructions say the same.
+
+## Computing with Maxima
+
+The manicule-cloud service also runs Maxima, with `maxima_evaluate`, `maxima_docs` and `maxima_packages`. The app uses
+`maxima_evaluate` as the voice's tool:
+
+- **A notebook per session.** Each call starts a fresh Maxima on the server, so the app keeps the session's cells that
+  ran cleanly and sends them all with each new one: definitions carry over. The service keeps recent runs, so only the
+  new cell is worked out, about 0.2 s once the server is warm. A cell that fails is dropped, and `fresh` starts over.
+  The app keeps the newest cells within the service's limits (200 cells, 64 KB).
+- **The panel card** (`MaximaCard`) shows the Maxima that ran, then the result typeset, then anything it printed.
+  Maxima writes TeX in its own dialect, so `MaximaTeX` rewrites `{a \over b}` as `\frac{a}{b}`, its plain-TeX matrices
+  as `pmatrix`, and `{\it x}` as `\mathit{x}`. A result the panel's typesetter still can't set is shown in Maxima's
+  one-line form.
+- **Plots.** `ax_draw2d` returns a Plotly figure, which the card draws with Swift Charts: lines and points, with
+  titles. `plot2d` returns gnuplot's SVG, which the app can't draw, so the voice is told to use `ax_draw2d` for the
+  panel, or `plot_graph` for a graph on the page the user keeps.
+- **Errors.** A Maxima error comes back to the voice with the message, and it is told to fix the code and try again,
+  never to give a result Maxima didn't.
+
 ### The gate
 
 With a prover available, `show_math`, `write_text` and `write_math` refuse anything `looksLikeProof` flags: several
@@ -335,11 +366,13 @@ A derivation or a calculation passes. The gate can't stop speech, which is why s
 | `Agent/LeanService.swift` | `SigV4`, `LeanClient`, search, result types, `LeanError`, name suggestions, `LeanSettings` |
 | `Agent/LeanProver.swift` | `LeanProver` (the harness: loop, tools, plan, edits, probe, review, budget, final check), `LeanProof` |
 | `Agent/LeanProofCard.swift` | The proof card |
+| `Agent/MaximaCard.swift` | The Maxima card, its plot, and the TeX conversion |
 | `Agent/LeanSettingsSection.swift` | Settings › Lean |
 | `Agent/TutorSession.swift` | The four tools, steering, the gate, progress lines, prover news, instructions |
 | `Agent/LiveVoice.swift` | Held replies, `replyToTurn`, `notify`, `HeldAudio` |
 | `Agent/TutorBar.swift` | Panel rendering and scrolling |
 | `ManiculeTests/LeanServiceTests.swift` | Signing, replies, errors, the client against a stub server |
+| `ManiculeTests/MaximaTests.swift` | TeX conversion and typesetting, results, plots, the notebook, steering |
 | `ManiculeTests/LeanProverTests.swift` | The harness against stub servers: plans, edits, the probe, search, the gate, steering, cards |
 
 ## Known limits
