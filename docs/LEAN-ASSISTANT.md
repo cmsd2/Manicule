@@ -56,8 +56,9 @@ flowchart LR
 
 ### Lean service and client
 
-**The service** (manicule-cloud) is an MCP server behind a Lambda function URL with IAM auth. It has three tools:
-`lean_check`, `lean_verify` and `lean_status`. Checks run against `Mathlib.Tactic` and
+**The service** (manicule-cloud) is an MCP server behind a Lambda function URL with IAM auth. It has four tools:
+`lean_check`, `lean_verify`, `lean_status` and `lean_search`, an index of Mathlib's names and statements searched by
+name fragments and by meaning. Checks run against `Mathlib.Tactic` and
 `Mathlib.Analysis.SpecialFunctions.Integrals.Basic`. The Lean server is an EC2 instance that stops when idle (30 minutes by default),
 so the first check after a pause waits for it to start. The full contract is in `manicule-cloud/docs/api.md`.
 
@@ -66,10 +67,13 @@ signatures to botocore's for the same request. It waits up to 130 s for a reply.
 after 5 s. It turns AWS refusals into plain errors: a clock that's off, or a key the deployment doesn't accept.
 `LeanCheck`, `LeanVerification` and `LeanStatus` decode the results.
 
+**Search.** `LeanClient.search` asks `lean_search` by name fragments and by Lean statements, in one call. Search by
+meaning uses OpenAI embeddings of every Mathlib statement, held by the service. A deployment without the index answers
+names through a small Lean program run by `lean_check` instead, which filters `env.constants` in several seconds.
+
 **Name suggestions.** When Lean reports a name it doesn't know ("Unknown constant", "Unknown identifier", or a lower-case
 name it took for a variable), `LeanClient.suggestions` searches Mathlib for it and returns the closest names with their
-statements. The search is a small Lean program run through `lean_check`: it filters `env.constants` by name fragments
-and ranks shortest first, in about 6 s, so no extra service is needed.
+statements.
 
 **Settings › Lean** holds the endpoint URL and the prover model in user defaults, and the AWS access key, secret and
 optional session token in the keychain. The Test button calls `lean_status`, which also starts a stopped server. Every
@@ -92,44 +96,146 @@ four tools to the voice's usual ones (`show_math`, page marks, plots and so on):
 ### The prover
 
 `LeanProver` is an actor that runs a reasoning model (`gpt-5.5` by default, set in Settings › Lean) on OpenAI's
-Responses API, in a loop like a coding agent:
+Responses API. Settings › Lean can also ask OpenAI for its priority tier, which answers sooner and costs more per token.
+The model writes the Lean and decides what to try next. The app around it, its harness, does the rest, and the next
+section describes it.
 
-- **Tools:** `lean_check`, which compiles the whole file and returns errors, sorry goals, "Try this" suggestions and
-  `did_you_mean`; `search_mathlib`; `show_progress`, a line for the user; and `ask_user`, which pauses the loop.
-- **Plan first.** Before proving anything, the prover calls `set_plan` with a skeleton: one lemma per step of the
-  agreed approach (`step1`, `step2`, …), each stated with its hypotheses and proved by `sorry`, and `theorem main` proved
-  from them. The app checks it in Lean and a reviewer reads it against the approach. That's a second request to the
-  same model at low effort, which sees only the statements and main's proof. Once accepted, the statements of the steps
-  and of main are fixed. The prover replaces each `sorry` and may add helper lemmas. Each step is one move on paper,
-  such as "p is even", so a Mathlib shortcut has nothing to settle: it could prove that p is even, not the claim.
-- **Why a skeleton.** Steering happens once, before the work, on about ten lines. An earlier design reviewed the
-  finished proof instead. It sent back correct proofs because "Mathlib already has this", and cost about 40 s a time.
-- **Edits, not files.** Once there is a file, the prover sends only what changed with `lean_edit`: whole declarations,
-  each put in place of the one with the same name, and a new helper before the next one it replaces, or before main.
-  The app keeps the file. Writing out the whole file each round cost 700–1,000 tokens, 8–12 s a round, on root 2.
-  Errors come back with the declaration they're in ("line 6 (step1, its line 4)"), with a status for every
-  declaration (checks, error or sorry). The log says which are still to fix.
-- **The probe.** When there's a plan, every check carries a short Lean program after the file. It reads the proof terms
-  of the file's own declarations, so `simp` and dot notation hide nothing, and prints which of the file's declarations
-  each one uses. The app uses that to confirm main still uses every planned step. Each check compares the file with the
-  plan: a changed or missing statement, or a step main no longer uses, makes the check not clean, and the prover is
-  told what the plan says.
-- **Mathlib's own proof of the claim.** At `set_plan`, the app searches Mathlib by main's statement. Lemmas that score
-  0.8 or more in meaning restate the claim (measured: 0.82–0.89 for restatements, up to about 0.77 for unrelated
-  lemmas). They come back as `mathlib_has`, as information: the student wants the argument. The probe also reports any
-  use of them, and a file that uses one doesn't count.
-- **A plan that's wrong.** When a step won't check after a few tries, the prover first tests whether it is false, with
-  `decide` or `norm_num` on small cases or by proving its negation. Whether the step is false or just stuck, it doesn't
-  change the plan on its own. It asks the user with `ask_user`, giving the counterexample or the stuck step and the plan
-  it would try instead, then calls `set_plan` again once they agree. The user's answer becomes part of the approach
-  the reviewer checks against.
-- **No plan.** A prover that reports a proof without one is asked once to put its file through `set_plan`.
 - **Budget:** 8 minutes of working time, not counting time waiting for the user, and up to 40 checks. It plans at medium
   reasoning effort and fixes at low. When the budget runs out its tools are taken away, and it must report.
 - **The final answer** is JSON: whether it proved it, the statement of `main`, a one-sentence idea, and the steps, each
-  with a short title, a paper-style explanation, a formal statement in ordinary notation, and the lemma behind it.
-- **The app's own check.** A claimed proof counts only if the final file has no `sorry`, `axiom`, `native_decide` or
-  similar, has a `theorem main`, and compiles cleanly when the app sends it to Lean again.
+  with a short title, a paper-style explanation, a formal statement in ordinary notation, and the lemma behind it. It
+  doesn't repeat the Lean: the app keeps the last file Lean accepted cleanly, and that is the proof.
+- **The app's own check.** A claimed proof counts only if that file has no `sorry`, `axiom`, `native_decide` or
+  similar, has a `theorem main`, keeps to the agreed plan, uses no lemma that proves the claim outright, and compiles
+  cleanly when the app sends it to Lean again.
+
+## The prover's harness
+
+The harness is everything around the model: the tools it can call, what each call returns, the file and the plan it
+works against, the rules the app enforces in code rather than in the prompt, and the budget. The design follows coding
+agents such as Claude Code, a loop of act, observe and fix that keeps going until the work is done. Almost every part
+below came from watching the √2 proof go wrong or run slowly and changing the harness, with the model unchanged.
+
+### The loop
+
+```mermaid
+flowchart TD
+    Start(["claim and agreed approach"]) --> Plan["set_plan: one lemma per step, proved by sorry,<br/>and main proved from the steps"]
+    Plan --> Shape{"Lean: does it compile? Does main use every step?<br/>Is any step the claim itself?"}
+    Shape -- "no: errors back to the prover" --> Plan
+    Shape -- yes --> Review{"Reviewer: do the steps carry out<br/>the agreed approach?"}
+    Review -- "no: problems back, shown to the user" --> Plan
+    Review -- yes --> Fixed["Plan fixed. The skeleton becomes the file."]
+    Fixed --> Edit["lean_edit: only the declarations that changed"]
+    Edit --> Check["Lean checks the file, with the probe after it"]
+    Check --> Back["Errors by declaration, a status for each one,<br/>suggestions, departures from the plan"]
+    Back -- "still to fix" --> Edit
+    Back -- "a step is false or stuck" --> Ask["ask_user, with the evidence<br/>and the plan it would try instead"]
+    Ask -- "user agrees" --> Plan
+    Back -- "all clean" --> Answer["Final JSON: idea and steps"]
+    Answer --> Own["The app checks the last clean file again"]
+    Own --> Card(["Proof card"])
+```
+
+`search_mathlib` and `show_progress` can come at any point, and a `lean_check` of a file with no `main` is a try-out
+that leaves the file alone.
+
+### Tools
+
+| Tool | What the model sends | What the harness does |
+| --- | --- | --- |
+| `set_plan` | The skeleton | Checks it in Lean with the probe, refuses a step that states the claim or a `main` that skips a step, searches Mathlib by main's statement, and has a reviewer read the statements and main's proof against the approach (about 1–2 s). On acceptance it fixes the statements and makes the skeleton the file. |
+| `lean_edit` | Whole declarations | Puts each in place of the one with the same name, a new helper before the next one it replaces or before `main`, then checks the file. |
+| `lean_check` | A whole file | Checks it and makes it the file. Once there's a plan, a file with no `main` is a try-out, checked on its own. |
+| `search_mathlib` | Name fragments, a Lean statement of the lemma wanted, or both | Sends every search of the turn to the service's index in one call: names, statements, and each statement's own fragments, with what both find ranked first. Says when search by meaning is still loading or only covers part of Mathlib. |
+| `show_progress` | A sentence | Puts it in the panel. |
+| `ask_user` | A question | Pauses the loop. The voice asks the user, and their answer resumes it and joins the agreed approach. |
+
+### What the harness holds
+
+| State | What it's for |
+| --- | --- |
+| The file | The last file checked. `lean_edit` changes it, so the model never has to write it out again. |
+| The last clean file | The proof. The final answer refers to it rather than repeating the Lean. |
+| The plan | The statements of the steps and of `main`, fixed once accepted. |
+| The agreed approach | What the voice handed over, plus each question the prover asked and the user's answer. The reviewer checks plans against it. |
+| Off-limits lemmas | Mathlib lemmas that prove the claim outright, found by searching on main's statement. |
+| The budget | Working time and checks. When it's spent, the tools are withdrawn and the model must answer. |
+
+### What comes back
+
+Lean judges correctness. A model judges one thing only: whether a plan carries out the agreed approach. Every check
+tells the prover:
+
+- **Where.** Each error and open goal names its declaration and its line within it: "line 6 (step1, its line 4)".
+- **What's left.** Each declaration's status: checks, error or sorry. The log records which are still to fix.
+- **What Lean suggests.** "Try this" from `exact?` and the like, and `did_you_mean`: for a name Lean doesn't know, the
+  closest names in Mathlib with their statements, from the index.
+- **Where the file leaves the plan.** A changed or missing statement, or a step `main` no longer uses, quoted against
+  what the plan says. The check isn't clean until it matches.
+- **Facts, not errors, about shortcuts.** Mathlib may prove the claim outright. `set_plan` names those lemmas under
+  `mathlib_has` as information. Only a file that actually uses one is refused.
+
+### The probe
+
+Rules about which lemmas a proof uses can't be checked by reading its text, because `simp`, `exact?` and dot notation
+use lemmas the text never names. So when there's a plan, or a lemma is off limits, every check carries a short Lean
+program after the file. It walks the proof terms of the file's own declarations with `getUsedConstantsAsSet` and prints
+which of them each one uses, and any off-limits lemma it finds. From that the app knows whether `main` reaches every
+step, and which declaration used which banned lemma. The probe adds about 0.1 s to a check.
+
+### Rules in code, not in the prompt
+
+The brief asks for all of these, and the harness enforces them whatever the model does:
+
+- No `sorry`, `axiom`, `native_decide` or similar in the final file, which must have a `theorem main`.
+- The final file compiles cleanly when the app checks it again.
+- The plan's statements don't change, and `main` uses every step.
+- No lemma that proves the claim outright, wherever it hides.
+- A proof reported without a plan is sent back once to go through `set_plan`.
+
+One rule stays with the model: when a step won't go through, it must test whether the step is false (with `decide`,
+`norm_num` or by proving its negation) and then ask the user rather than change approach on its own. The reviewer is
+the backstop, since any new plan must still carry out the agreed approach.
+
+### Where the time goes
+
+A Lean check takes 0.3–1.8 s, and a turn's searches about 1 s. A model round takes 2–12 s, mostly in proportion to how
+much it writes. Model rounds are about 90% of a proof's time, so the harness works to cut rounds and written tokens:
+
+- **Searches in one call.** Separate requests each started a cold Lambda: three searches took 3.8–4.7 s, and now take
+  about 1.1 s. The brief asks for a turn's searches to be sent together, which saves a round each.
+- **Edits, not files.** Writing the whole file each round cost 700–1,000 tokens, 8–12 s. An edit sends one lemma.
+- **No repeated Lean.** The final answer used to repeat the whole file: 1,415 tokens and 14 s, now 438 tokens and 5 s.
+- **Priority tier.** Rounds about 40% shorter, at a higher price, when switched on.
+
+### How it got here
+
+Each row is one run of the √2 proof, and runs vary a lot, so read the times as rough.
+
+| Change | Time | Checks | What it showed |
+| --- | --- | --- | --- |
+| First loop, Mathlib searched by a Lean program | 60–176 s | 2–12 | Searches took about 30 s of a 60 s run. |
+| Searches batched into one program | not timed | not timed | Searches down to 7.6 s. |
+| The service's search index | 53 s | 2 | Searches 0.4 s; about 51 s of model rounds. |
+| No repeated Lean, priority tier | 39 s | 6 | Rounds averaged 4.1 s instead of 7.3 s. |
+| Search by statement | 52 s | 7 | Proved it with `irrational_sqrt_natCast_iff`: correct, but not the argument. |
+| A reviewer reads the finished proof | about 130 s | 13 | Sent a correct parity proof back twice because Mathlib has the result. |
+| Plan first | 83 s | 8 | The parity argument. The plan review took 1.2 s. |
+| Searches sent together | 188 s | 16 | Every round rewrote the whole file, 8–12 s each. |
+| `lean_edit` | 139 s | 11 | Two try-outs replaced the file and cost 25–35 s; fixed since. |
+
+What didn't work, and what replaced it:
+
+- **A rule in the brief.** "Don't prove main by a theorem that is the claim." The model used a generalisation of the
+  claim and treated it as a step.
+- **A ban by similarity alone.** Restatements of the claim score 0.82–0.89 against main's statement, but that
+  generalisation scored 0.66, below unrelated lemmas.
+- **A review of the finished proof.** It came too late, judged without evidence, and each send-back cost a round of
+  rework.
+
+What worked was moving the judgement earlier and making it smaller: a plan of a few statements, reviewed once in about
+a second, then held by code.
 
 ## A proof request, end to end
 
@@ -149,18 +255,22 @@ sequenceDiagram
     App->>Prover: start(claim, context)
     App->>Voice: steering: "give the idea only" + response.create
     Voice-->>User: the strategy, and "the checked proof is on its way"
+    Prover->>Model: request (tools)
+    Model-->>Prover: set_plan (skeleton)
+    Prover->>Lean: check the skeleton, with the probe
+    Prover->>Model: reviewer: does the plan carry out the approach?
     loop until Lean accepts the file
-        Prover->>Model: request (tools)
-        Model-->>Prover: lean_check / search_mathlib / show_progress / ask_user
-        Prover->>Lean: compile the file
-        Lean-->>Prover: errors, goals, suggestions
+        Model-->>Prover: lean_edit / search_mathlib / show_progress / ask_user
+        Prover->>Lean: check the file, with the probe
+        Lean-->>Prover: errors by declaration, goals, suggestions
         Prover-->>App: progress → panel
+        Prover->>Model: results
     end
     Model-->>Prover: final JSON
     Prover->>Lean: the app's own check of the final file
     Prover-->>App: proof
     App->>App: outline card in the panel
-    App->>Voice: notify: "proved; say the idea, offer to go through it"
+    App->>Voice: notify: "proved, say the idea, offer to go through it"
     Voice-->>User: the idea, and an offer
     User->>Voice: "walk me through it"
     Voice->>App: show_proof_step(1)
@@ -214,7 +324,7 @@ A derivation or a calculation passes. The gate can't stop speech, which is why s
   deployment directly, with nothing in between. The Lean endpoint accepts only requests signed by an IAM user holding
   the deployment's invoke policy.
 - Cost: the voice and the prover bill to the user's OpenAI account, and the Lean server bills to their AWS account while
-  it runs. A proof has taken 1 to 3 minutes and 2 to 12 checks.
+  it runs. A proof of √2's irrationality has taken 40 s to 3 minutes and 6 to 16 checks.
 - The assistant log (`TutorDebug.log`) records turns, tool calls, prover progress and the final Lean. It never records
   keys.
 
@@ -222,15 +332,15 @@ A derivation or a calculation passes. The gate can't stop speech, which is why s
 
 | File | What's in it |
 | --- | --- |
-| `Agent/LeanService.swift` | `SigV4`, `LeanClient`, result types, `LeanError`, name suggestions, `LeanSettings` |
-| `Agent/LeanProver.swift` | `LeanProver` (agent loop, tools, budget, final check), `LeanProof`, Mathlib search program |
+| `Agent/LeanService.swift` | `SigV4`, `LeanClient`, search, result types, `LeanError`, name suggestions, `LeanSettings` |
+| `Agent/LeanProver.swift` | `LeanProver` (the harness: loop, tools, plan, edits, probe, review, budget, final check), `LeanProof` |
 | `Agent/LeanProofCard.swift` | The proof card |
 | `Agent/LeanSettingsSection.swift` | Settings › Lean |
 | `Agent/TutorSession.swift` | The four tools, steering, the gate, progress lines, prover news, instructions |
 | `Agent/LiveVoice.swift` | Held replies, `replyToTurn`, `notify`, `HeldAudio` |
 | `Agent/TutorBar.swift` | Panel rendering and scrolling |
 | `ManiculeTests/LeanServiceTests.swift` | Signing, replies, errors, the client against a stub server |
-| `ManiculeTests/LeanProverTests.swift` | The agent loop against stub servers, suggestions, the gate, steering, cards |
+| `ManiculeTests/LeanProverTests.swift` | The harness against stub servers: plans, edits, the probe, search, the gate, steering, cards |
 
 ## Known limits
 
