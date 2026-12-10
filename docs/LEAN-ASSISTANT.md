@@ -104,6 +104,11 @@ Responses API, in a loop like a coding agent:
   such as "p is even", so a Mathlib shortcut has nothing to settle: it could prove that p is even, not the claim.
 - **Why a skeleton.** Steering happens once, before the work, on about ten lines. An earlier design reviewed the
   finished proof instead. It sent back correct proofs because "Mathlib already has this", and cost about 40 s a time.
+- **Edits, not files.** Once there is a file, the prover sends only what changed with `lean_edit`: whole declarations,
+  each put in place of the one with the same name, and a new helper before the next one it replaces, or before main.
+  The app keeps the file. Writing out the whole file each round cost 700–1,000 tokens, 8–12 s a round, on root 2.
+  Errors come back with the declaration they're in ("line 6 (step1, its line 4)"), with a status for every
+  declaration (checks, error or sorry). The log says which are still to fix.
 - **The probe.** When there's a plan, every check carries a short Lean program after the file. It reads the proof terms
   of the file's own declarations, so `simp` and dot notation hide nothing, and prints which of the file's declarations
   each one uses. The app uses that to confirm main still uses every planned step. Each check compares the file with the

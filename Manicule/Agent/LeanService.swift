@@ -387,6 +387,51 @@ extension LeanClient {
                             note: statement == nil ? nil : String(localized: "The search index isn't available now, so only names were searched."))
     }
 
+    /// Name searches and statement searches in one call to the index, which embeds every statement in one request. Each
+    /// statement may bring name fragments of its own: what both find comes first. Throws when the index can't answer this
+    /// way (an older deployment, one without semantic search, or one still building), for the caller to search apart.
+    func search(names: [[String]], statements entries: [(fragments: [String]?, statement: String)], limit: Int = 25)
+        async throws -> (names: [[String]], statements: [SearchResult]) {
+        let own = entries.compactMap(\.fragments)
+        let queries = names + own
+        let statements = entries.map { String($0.statement.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500)) }
+        guard !statements.isEmpty, statements.count <= 10, statements.allSatisfy({ !$0.isEmpty }), queries.count <= 10,
+              queries.allSatisfy({ $0.allSatisfy { (1...64).contains($0.count) } }) else {
+            throw LeanError.unavailable(String(localized: "That batch is too large for one search."))
+        }
+        var arguments: [String: JSONValue] = ["limit": .number(Double(min(max(limit, 1), 100))),
+                                              "statements": .array(statements.map(JSONValue.string))]
+        if !queries.isEmpty { arguments["queries"] = .array(queries.map { .array($0.map(JSONValue.string)) }) }
+        let result = try await call("lean_search", arguments)
+        let lists = (result["results"]?.arrayValue ?? []).map { ($0.arrayValue ?? []).compactMap(\.stringValue) }
+        let perStatement = result["matches_by_statement"]?.arrayValue ?? []
+        guard lists.count == queries.count, perStatement.count == statements.count else {
+            throw LeanError.unavailable(String(localized: "The search index gave an unexpected answer."))
+        }
+        let note = result["semantic_error"]?.stringValue.map { String(localized: "Searching by statement failed (\($0)), so only names were searched.") }
+        var ownIndex = names.count
+        let found = entries.enumerated().map { index, entry -> SearchResult in
+            var semantic = (perStatement[index].arrayValue ?? []).compactMap { match -> SearchResult.Match? in
+                guard let name = match["name"]?.stringValue,
+                      match["found_by"]?.arrayValue?.contains(.string("semantic")) ?? true else { return nil }
+                return SearchResult.Match(name: name, statement: match["statement"]?.stringValue ?? "", score: match["score"]?.doubleValue)
+            }
+            guard entry.fragments != nil else { return SearchResult(perQuery: [], matches: semantic, indexed: true, note: note) }
+            let byName = lists[ownIndex].map { line -> SearchResult.Match in
+                let parts = line.components(separatedBy: " : ")
+                return SearchResult.Match(name: parts[0], statement: parts.dropFirst().joined(separator: " : "), score: nil)
+            }
+            ownIndex += 1
+            // What both find first, in meaning's order; then the rest by meaning; then the rest by name.
+            let named = Set(byName.map(\.name))
+            semantic = semantic.filter { named.contains($0.name) } + semantic.filter { !named.contains($0.name) }
+            let seen = Set(semantic.map(\.name))
+            return SearchResult(perQuery: [lists[ownIndex - 1]], matches: Array((semantic + byName.filter { !seen.contains($0.name) }).prefix(limit)),
+                                indexed: true, note: note)
+        }
+        return (Array(lists.prefix(names.count)), found)
+    }
+
     private func askIndex(_ queries: [[String]], statement: String?, limit: Int) async throws -> SearchResult {
         var arguments: [String: JSONValue] = ["limit": .number(Double(min(max(limit, 1), 100)))]
         if !queries.isEmpty { arguments["queries"] = .array(queries.map { .array($0.map(JSONValue.string)) }) }
