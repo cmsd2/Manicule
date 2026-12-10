@@ -408,7 +408,7 @@ extension LeanClient {
         guard lists.count == queries.count, perStatement.count == statements.count else {
             throw LeanError.unavailable(String(localized: "The search index gave an unexpected answer."))
         }
-        let note = result["semantic_error"]?.stringValue.map { String(localized: "Searching by statement failed (\($0)), so only names were searched.") }
+        let note = Self.semanticNote(result)
         var ownIndex = names.count
         let found = entries.enumerated().map { index, entry -> SearchResult in
             var semantic = (perStatement[index].arrayValue ?? []).compactMap { match -> SearchResult.Match? in
@@ -432,6 +432,18 @@ extension LeanClient {
         return (Array(lists.prefix(names.count)), found)
     }
 
+    /// What the prover should know about a statement search's results: that meaning wasn't searched, and why, or that only
+    /// part of Mathlib is indexed by meaning yet, so a short list doesn't mean Mathlib has nothing.
+    static func semanticNote(_ result: JSONValue) -> String? {
+        if let error = result["semantic_error"]?.stringValue {
+            return String(localized: "Searching by statement didn't run (\(error)), so only names were searched.")
+        }
+        if let coverage = result["semantic_coverage"]?.doubleValue, coverage < 1 {
+            return String(localized: "Searching by statement covers \(Int((coverage * 100).rounded(.down)))% of Mathlib so far, so a lemma may be missing from these results.")
+        }
+        return nil
+    }
+
     private func askIndex(_ queries: [[String]], statement: String?, limit: Int) async throws -> SearchResult {
         var arguments: [String: JSONValue] = ["limit": .number(Double(min(max(limit, 1), 100)))]
         if !queries.isEmpty { arguments["queries"] = .array(queries.map { .array($0.map(JSONValue.string)) }) }
@@ -446,7 +458,7 @@ extension LeanClient {
             return SearchResult.Match(name: name, statement: match["statement"]?.stringValue ?? "", score: match["score"]?.doubleValue)
         }
         return SearchResult(perQuery: lists.map { ($0.arrayValue ?? []).compactMap(\.stringValue) }, matches: matches, indexed: true,
-                            note: result["semantic_error"]?.stringValue.map { String(localized: "Searching by statement failed (\($0)), so only names were searched.") })
+                            note: Self.semanticNote(result))
     }
 }
 

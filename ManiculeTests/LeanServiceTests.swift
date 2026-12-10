@@ -241,4 +241,12 @@ final class LeanServiceTests: XCTestCase {
         XCTAssertEqual(reply["checked"], .bool(false))
         XCTAssertEqual(reply["errors"]?.arrayValue?.first?.stringValue, "line 1: unsolved goals\n⊢ False")
     }
+
+    func testASearchSaysWhenMeaningWasPartlyOrNotSearched() {
+        XCTAssertNil(LeanClient.semanticNote(.object([:])))
+        XCTAssertNil(LeanClient.semanticNote(.object(["semantic_coverage": .number(1)])))
+        XCTAssertEqual(LeanClient.semanticNote(.object(["semantic_coverage": .number(0.973)]))?.contains("97%"), true)
+        XCTAssertEqual(LeanClient.semanticNote(.object(["semantic_error": .string("Semantic search is still loading its vectors")]))?
+            .contains("still loading"), true)
+    }
 }
